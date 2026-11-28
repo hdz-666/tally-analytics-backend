@@ -16,13 +16,16 @@
 --   2. public stock / sales views     (tallydb)
 --   3. public area-wise sales         (tallydb + party_area)
 --   4. tallypnl ledger & P&L          (tallypnl; COGS from tallydb)
---   5. Refresh — run after every data sync
+--   5. Folder order book              (catalogs + distribution log)
+--   6. Access control                 (app roles; lock down the Data API)
+--   7. Refresh — run after every data sync
 --
 -- Re-run behaviour
 --   Parts 1–2 use IF NOT EXISTS: re-running never drops data, but it also won't
 --   change an existing view — DROP it first if its definition changes.
 --   Part 3 recreates v_sales_by_area. Part 4 recreates its views WITH NO DATA,
---   so run Part 5 afterwards.
+--   so run Part 7 afterwards. Part 6 re-applies its REVOKEs, so keep it
+--   after everything that (re)creates a table or view.
 -- =============================================================================
 
 
@@ -1204,7 +1207,149 @@ ORDER BY m.month;
 
 
 -- ###############################################################################
--- PART 5 — Refresh (run after every data sync, in this order)
+-- PART 5 — Folder order book (catalog distribution log)
+-- ###############################################################################
+-- Catalogs are the printed samples sent to retailers, as folders or boxes.
+-- Each catalog_records row is one catalog sent to one retailer on a date.
+-- The backend keeps catalogs.folder_stock / box_stock in step with the log
+-- (copies out = qty − returned_qty). Stock may go negative — sends are never
+-- blocked, the app warns instead. NULL stock = not tracked.
+
+-- An earlier, never-released draft of this page used these tables.
+DROP TABLE IF EXISTS public.folder_dispatches;
+DROP TABLE IF EXISTS public.folder_order_items;
+DROP TABLE IF EXISTS public.folder_orders;
+DROP TABLE IF EXISTS public.folders;
+
+CREATE TABLE IF NOT EXISTS public.catalogs (
+    id           bigserial PRIMARY KEY,
+    name         text NOT NULL,
+    -- Product category (Tally stock group), e.g. Gloirio. Company execs only
+    -- see catalogs in their assigned groups; NULL = not assigned yet, so
+    -- only staff see it.
+    stock_group  varchar(1024),
+    folder_stock integer,
+    box_stock    integer,
+    version_from smallint,
+    version_to   smallint,
+    created_at   timestamptz NOT NULL DEFAULT now(),
+    updated_at   timestamptz NOT NULL DEFAULT now(),
+    CHECK (version_to IS NULL OR version_from IS NULL
+           OR version_to >= version_from)
+);
+
+-- Names are unique ignoring case, so "Zurich Season 8" and
+-- "ZURICH SEASON 8" can't both exist.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_catalogs_name
+    ON public.catalogs (upper(name));
+
+CREATE TABLE IF NOT EXISTS public.catalog_records (
+    id                  bigserial PRIMARY KEY,
+    sent_on             date NOT NULL,
+    -- RESTRICT: a catalog with records can't be deleted.
+    catalog_id          bigint NOT NULL
+                        REFERENCES public.catalogs(id) ON DELETE RESTRICT,
+    -- Usually a Tally party name; free text allowed for retailers not yet in
+    -- Tally — fix it later from Modify.
+    retailer            text NOT NULL,
+    location            text,
+    type                text NOT NULL CHECK (type IN ('folder', 'box')),
+    qty                 integer NOT NULL CHECK (qty > 0),
+    returned_qty        integer NOT NULL DEFAULT 0
+                        CHECK (returned_qty >= 0 AND returned_qty <= qty),
+    status              text NOT NULL DEFAULT 'sent'
+                        CHECK (status IN ('sent', 'received', 'returned')),
+    -- Is the catalog still at the retailer's shop, as last checked?
+    presence            text NOT NULL DEFAULT 'unknown'
+                        CHECK (presence IN ('present', 'missing', 'unknown')),
+    presence_checked_on date,
+    notes               text,
+    -- Set by the spreadsheet importer so re-running it skips rows it has
+    -- already loaded; NULL for records entered in the app.
+    import_key          text UNIQUE,
+    created_by          uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+    created_at          timestamptz NOT NULL DEFAULT now(),
+    updated_at          timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_catalog_records_catalog
+    ON public.catalog_records (catalog_id);
+CREATE INDEX IF NOT EXISTS idx_catalog_records_sent_on
+    ON public.catalog_records (sent_on DESC);
+CREATE INDEX IF NOT EXISTS idx_catalog_records_retailer
+    ON public.catalog_records (retailer);
+
+-- Only the backend (connecting as postgres) touches these; RLS with no
+-- policies keeps the Data API out even if a grant slips back in.
+ALTER TABLE public.catalogs        ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.catalog_records ENABLE ROW LEVEL SECURITY;
+
+
+-- ###############################################################################
+-- PART 6 — Access control
+-- ###############################################################################
+-- Roles: admin (everything), executive (dashboard, inventory, sales, area
+-- sales, folder order book), accountant (as executive, plus modifying
+-- catalogs), company_exec (sales, area sales and the order book for their
+-- assigned stock groups only — no rates or stock value). The FastAPI backend enforces these on
+-- every request; it connects as postgres, which bypasses RLS.
+--
+-- A user with no row in user_roles gets no access. Manage roles from the
+-- app's Users page; bootstrap the first admin by hand (see the bottom of
+-- this part).
+
+CREATE TABLE IF NOT EXISTS public.user_roles (
+    user_id    uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+    role       text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Kept outside CREATE TABLE so re-running picks up new roles.
+ALTER TABLE public.user_roles DROP CONSTRAINT IF EXISTS user_roles_role_check;
+ALTER TABLE public.user_roles ADD CONSTRAINT user_roles_role_check
+    CHECK (role IN ('admin', 'executive', 'accountant', 'company_exec'));
+
+-- Top-level stock groups (brands such as Gloirio, Trend) a company exec may
+-- see. Every group nested under them is included automatically.
+CREATE TABLE IF NOT EXISTS public.user_categories (
+    user_id     uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    stock_group varchar(1024) NOT NULL,
+    PRIMARY KEY (user_id, stock_group)
+);
+
+ALTER TABLE public.user_roles      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_categories ENABLE ROW LEVEL SECURITY;
+
+-- The browser key may only read the signed-in user's own rows, never write.
+DROP POLICY IF EXISTS "read own role" ON public.user_roles;
+CREATE POLICY "read own role" ON public.user_roles
+    FOR SELECT TO authenticated USING (user_id = (SELECT auth.uid()));
+
+DROP POLICY IF EXISTS "read own categories" ON public.user_categories;
+CREATE POLICY "read own categories" ON public.user_categories
+    FOR SELECT TO authenticated USING (user_id = (SELECT auth.uid()));
+
+-- Close the Data API. Supabase grants anon/authenticated access to every new
+-- object in public by default, and materialized views can't carry RLS — so
+-- without this anyone holding the publishable key (it ships in the frontend
+-- bundle) could read every sales view directly, bypassing the backend.
+-- The app never reads data through the Data API, so nothing depends on it.
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL TABLES IN SCHEMA tallydb FROM anon, authenticated;
+REVOKE ALL ON ALL TABLES IN SCHEMA tallypnl FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public
+    REVOKE ALL ON TABLES FROM anon, authenticated;
+
+GRANT SELECT ON public.user_roles, public.user_categories TO authenticated;
+
+-- Bootstrap the first admin (run once, with your own login email):
+-- INSERT INTO public.user_roles (user_id, role)
+-- SELECT id, 'admin' FROM auth.users WHERE email = 'you@example.com'
+-- ON CONFLICT (user_id) DO UPDATE SET role = 'admin';
+
+
+-- ###############################################################################
+-- PART 7 — Refresh (run after every data sync, in this order)
 -- ###############################################################################
 -- Run these on their own — not as part of the setup above.
 --
