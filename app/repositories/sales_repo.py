@@ -3,6 +3,8 @@ from datetime import date
 from app.schemas.sales import (
     MonthlySalesSchema,
     GroupSalesSchema,
+    LedgerInvoiceLineSchema,
+    LedgerSalesSchema,
     TopMoverSchema,
 )
 
@@ -16,12 +18,19 @@ def _scope(
         conditions.append(f"stock_group = ANY(${len(args)})")
 
 
+def _party(conditions: list[str], args: list, party: str | None) -> None:
+    if party:
+        args.append(party)
+        conditions.append(f"party_name = ${len(args)}")
+
+
 async def get_monthly_sales(
     conn: asyncpg.Connection,
     item: str | None = None,
     from_date: date | None = None,
     to_date: date | None = None,
     allowed_groups: list[str] | None = None,
+    party: str | None = None,
 ) -> list[MonthlySalesSchema]:
     conditions = []
     args: list = []
@@ -36,11 +45,19 @@ async def get_monthly_sales(
         args.append(to_date)
         conditions.append(f"month <= ${len(args)}")
     _scope(conditions, args, allowed_groups)
+    _party(conditions, args, party)
 
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-    rows = await conn.fetch(
-        f"SELECT * FROM v_sales_monthly {where} ORDER BY item, month", *args
+    # A ledger filter needs the per-party view, summed back to item level.
+    source = (
+        f"""SELECT month, item, stock_group,
+                   SUM(sold_qty) AS sold_qty, SUM(sold_amount) AS sold_amount
+            FROM v_sales_by_party {where}
+            GROUP BY month, item, stock_group"""
+        if party
+        else f"SELECT * FROM v_sales_monthly {where}"
     )
+    rows = await conn.fetch(f"{source} ORDER BY item, month", *args)
     return [MonthlySalesSchema(**dict(r)) for r in rows]
 
 
@@ -49,6 +66,7 @@ async def get_sales_by_group(
     from_date: date | None = None,
     to_date: date | None = None,
     allowed_groups: list[str] | None = None,
+    party: str | None = None,
 ) -> list[GroupSalesSchema]:
     conditions = []
     args: list = []
@@ -60,13 +78,19 @@ async def get_sales_by_group(
         args.append(to_date)
         conditions.append(f"month <= ${len(args)}")
     _scope(conditions, args, allowed_groups)
+    _party(conditions, args, party)
 
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-    rows = await conn.fetch(
-        f"SELECT * FROM v_sales_by_group {where}"
-        " ORDER BY stock_group, month",
-        *args
+    source = (
+        f"""SELECT month,
+                   COALESCE(stock_group, 'Uncategorised') AS stock_group,
+                   SUM(sold_qty) AS sold_qty, SUM(sold_amount) AS sold_amount
+            FROM v_sales_by_party {where}
+            GROUP BY 1, 2"""
+        if party
+        else f"SELECT * FROM v_sales_by_group {where}"
     )
+    rows = await conn.fetch(f"{source} ORDER BY stock_group, month", *args)
     return [GroupSalesSchema(**dict(r)) for r in rows]
 
 
@@ -114,3 +138,100 @@ async def get_top_movers(
             limit
         )
     return [TopMoverSchema(**dict(r)) for r in rows]
+
+
+_SALES_LINES = """
+    FROM tallydb.trn_voucher v
+    JOIN tallydb.trn_inventory i        ON i.guid = v.guid
+    LEFT JOIN tallydb.mst_stock_item si ON si.name = i.item
+    WHERE v.voucher_type IN (
+            SELECT name FROM tallydb.mst_vouchertype WHERE parent = 'Sales'
+        )
+      AND i.quantity < 0
+      AND COALESCE(v.party_name, '') <> ''
+"""
+
+
+def line_filters(
+    args: list,
+    from_date: date | None,
+    to_date: date | None,
+    stock_groups: list[str] | None,
+    allowed_groups: list[str] | None,
+) -> str:
+    """Extra AND clauses for the sales-line queries below. stock_groups is
+    the user's category filter; allowed_groups a company exec's scope."""
+    clauses = []
+    if from_date:
+        args.append(from_date)
+        clauses.append(f"v.date >= ${len(args)}")
+    if to_date:
+        args.append(to_date)
+        clauses.append(f"v.date <= ${len(args)}")
+    for groups in (stock_groups, allowed_groups):
+        if groups is not None:
+            args.append(groups)
+            clauses.append(f"si.parent = ANY(${len(args)})")
+    return "".join(f"\n      AND {c}" for c in clauses)
+
+
+async def get_ledger_sales(
+    conn: asyncpg.Connection,
+    from_date: date | None = None,
+    to_date: date | None = None,
+    stock_groups: list[str] | None = None,
+    allowed_groups: list[str] | None = None,
+) -> list[LedgerSalesSchema]:
+    """Sales per ledger (party) — read from the vouchers, not the monthly
+    views, so invoice counts and the last sale date are exact."""
+    args: list = []
+    filters = line_filters(
+        args, from_date, to_date, stock_groups, allowed_groups
+    )
+    rows = await conn.fetch(
+        f"""
+        SELECT v.party_name,
+               SUM(ABS(i.amount))     AS sold_amount,
+               SUM(ABS(i.quantity))   AS sold_qty,
+               COUNT(DISTINCT i.item) AS item_count,
+               COUNT(DISTINCT v.guid) AS invoice_count,
+               MAX(v.date)            AS last_sale
+        {_SALES_LINES}{filters}
+        GROUP BY v.party_name
+        ORDER BY sold_amount DESC
+        """,
+        *args,
+    )
+    return [LedgerSalesSchema(**dict(r)) for r in rows]
+
+
+async def get_ledger_invoices(
+    conn: asyncpg.Connection,
+    party: str,
+    from_date: date | None = None,
+    to_date: date | None = None,
+    stock_groups: list[str] | None = None,
+    allowed_groups: list[str] | None = None,
+) -> list[LedgerInvoiceLineSchema]:
+    """One ledger's sales lines, newest first, with their voucher."""
+    args: list = [party]
+    filters = line_filters(
+        args, from_date, to_date, stock_groups, allowed_groups
+    )
+    rows = await conn.fetch(
+        f"""
+        SELECT v.guid           AS voucher_id,
+               v.date           AS sold_on,
+               v.voucher_number,
+               v.voucher_type,
+               i.item,
+               si.parent        AS stock_group,
+               ABS(i.quantity)  AS qty,
+               ABS(i.amount)    AS amount
+        {_SALES_LINES}
+      AND v.party_name = $1{filters}
+        ORDER BY v.date DESC, v.voucher_number DESC, i.item
+        """,
+        *args,
+    )
+    return [LedgerInvoiceLineSchema(**dict(r)) for r in rows]

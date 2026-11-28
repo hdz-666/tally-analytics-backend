@@ -10,6 +10,7 @@ from app.routers import (
     forecast,
     ledger,
     order_book,
+    profit,
     purchases,
     sales,
     stock,
@@ -62,6 +63,12 @@ app.include_router(
     ledger.router,
     prefix="/api/ledger",
     tags=["ledger"],
+    dependencies=_admin,
+)
+app.include_router(
+    profit.router,
+    prefix="/api/profit",
+    tags=["profit"],
     dependencies=_admin,
 )
 app.include_router(
