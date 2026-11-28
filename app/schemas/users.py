@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-Role = Literal["admin", "executive", "company_exec"]
+Role = Literal["admin", "executive", "accountant", "company_exec"]
 
 
 class MeSchema(BaseModel):

@@ -4,6 +4,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.core.auth import (
+    ACCOUNTANT,
     ADMIN,
     COMPANY_EXEC,
     EXECUTIVE,
@@ -25,31 +26,39 @@ def principal_for(role: str, groups: tuple[str, ...] | None = None):
     )
 
 
+ALL = {ADMIN, EXECUTIVE, ACCOUNTANT, COMPANY_EXEC}
+STAFF = {ADMIN, EXECUTIVE, ACCOUNTANT}
+
 # Endpoint → roles allowed to reach it. Anything not listed gets a 403.
 ACCESS = [
-    ("GET", "/api/stock/items", {ADMIN, EXECUTIVE, COMPANY_EXEC}),
-    ("GET", "/api/stock/groups", {ADMIN, EXECUTIVE, COMPANY_EXEC}),
-    ("GET", "/api/stock/summary", {ADMIN, EXECUTIVE}),
+    ("GET", "/api/stock/items", ALL),
+    ("GET", "/api/stock/groups", ALL),
+    ("GET", "/api/stock/summary", STAFF),
     ("GET", "/api/stock/debug/tables", {ADMIN}),
-    ("GET", "/api/sales/monthly", {ADMIN, EXECUTIVE, COMPANY_EXEC}),
-    ("GET", "/api/sales/by-group", {ADMIN, EXECUTIVE, COMPANY_EXEC}),
-    ("GET", "/api/sales/top-movers", {ADMIN, EXECUTIVE, COMPANY_EXEC}),
-    ("GET", "/api/sales/by-area", {ADMIN, EXECUTIVE, COMPANY_EXEC}),
-    ("GET", "/api/sales/pincodes", {ADMIN, EXECUTIVE, COMPANY_EXEC}),
-    ("GET", "/api/sales/clients/Acme/items",
-     {ADMIN, EXECUTIVE, COMPANY_EXEC}),
-    ("GET", "/api/forecast/reorder-alerts", {ADMIN, EXECUTIVE}),
+    ("GET", "/api/sales/monthly", ALL),
+    ("GET", "/api/sales/by-group", ALL),
+    ("GET", "/api/sales/top-movers", ALL),
+    ("GET", "/api/sales/by-area", ALL),
+    ("GET", "/api/sales/pincodes", ALL),
+    ("GET", "/api/sales/clients/Acme/items", ALL),
+    ("GET", "/api/forecast/reorder-alerts", STAFF),
     ("GET", "/api/forecast/items", {ADMIN}),
     ("POST", "/api/forecast/run", {ADMIN}),
     ("GET", "/api/purchases/by-group", {ADMIN}),
     ("GET", "/api/ledger/pnl", {ADMIN}),
     ("POST", "/api/ledger/refresh", {ADMIN}),
     ("GET", "/api/users", {ADMIN}),
-    ("GET", "/api/me", {ADMIN, EXECUTIVE, COMPANY_EXEC}),
+    ("GET", "/api/me", ALL),
+    ("GET", "/api/order-book/catalogs", ALL),
+    ("POST", "/api/order-book/catalogs", {ADMIN}),
+    ("PUT", "/api/order-book/catalogs/1", {ADMIN, ACCOUNTANT}),
+    ("DELETE", "/api/order-book/catalogs/1", {ADMIN}),
+    ("GET", "/api/order-book/records", ALL),
+    ("GET", "/api/order-book/clients", ALL),
 ]
 
 
-@pytest.mark.parametrize("role", [ADMIN, EXECUTIVE, COMPANY_EXEC])
+@pytest.mark.parametrize("role", sorted(ALL))
 @pytest.mark.parametrize("method,path,allowed", ACCESS)
 async def test_access_matrix(
     client, mock_conn, as_principal, mocker, role, method, path, allowed
@@ -123,7 +132,7 @@ async def test_company_exec_without_groups_sees_nothing(
     assert [] in args
 
 
-@pytest.mark.parametrize("role", [ADMIN, EXECUTIVE])
+@pytest.mark.parametrize("role", [ADMIN, EXECUTIVE, ACCOUNTANT])
 async def test_staff_sales_are_unscoped(client, mock_conn, as_principal, role):
     as_principal(principal_for(role))
     await client.get("/api/sales/monthly")

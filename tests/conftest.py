@@ -36,6 +36,7 @@ class MockConnection:
         self.fetchrow = AsyncMock(return_value=None)
         self.fetchval = AsyncMock(return_value=None)
         self.execute = AsyncMock(return_value=None)
+        self.executemany = AsyncMock(return_value=None)
         self.copy_records_to_table = AsyncMock(return_value=None)
 
     def transaction(self):

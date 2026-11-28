@@ -15,8 +15,11 @@ _bearer = HTTPBearer()
 
 ADMIN = "admin"
 EXECUTIVE = "executive"
+ACCOUNTANT = "accountant"
 COMPANY_EXEC = "company_exec"
-ROLES = (ADMIN, EXECUTIVE, COMPANY_EXEC)
+ROLES = (ADMIN, EXECUTIVE, ACCOUNTANT, COMPANY_EXEC)
+# Roles that see all categories and the internal pages (dashboard, inventory).
+STAFF = (ADMIN, EXECUTIVE, ACCOUNTANT)
 
 
 def get_current_user(

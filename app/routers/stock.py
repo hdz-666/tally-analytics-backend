@@ -4,7 +4,7 @@ import asyncpg
 from app.core.auth import (
     ADMIN,
     COMPANY_EXEC,
-    EXECUTIVE,
+    STAFF,
     Principal,
     get_principal,
     require_roles,
@@ -67,7 +67,7 @@ async def list_groups(
 @router.get(
     "/summary",
     response_model=StockSummarySchema,
-    dependencies=[Depends(require_roles(ADMIN, EXECUTIVE))],
+    dependencies=[Depends(require_roles(*STAFF))],
 )
 async def summary(conn: asyncpg.Connection = Depends(get_conn)):
     async with conn as c:

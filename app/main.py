@@ -5,8 +5,16 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
 from app.core.database import create_pool, close_pool
-from app.core.auth import ADMIN, COMPANY_EXEC, EXECUTIVE, require_roles
-from app.routers import stock, sales, purchases, forecast, ledger, users
+from app.core.auth import ADMIN, ROLES, STAFF, require_roles
+from app.routers import (
+    forecast,
+    ledger,
+    order_book,
+    purchases,
+    sales,
+    stock,
+    users,
+)
 
 
 @asynccontextmanager
@@ -28,8 +36,8 @@ app.add_middleware(
 
 # Every router needs a signed-in user with a role; each list below is who
 # may reach it. Finer per-endpoint rules live in the routers themselves.
-_all_roles = [Depends(require_roles(ADMIN, EXECUTIVE, COMPANY_EXEC))]
-_staff = [Depends(require_roles(ADMIN, EXECUTIVE))]
+_all_roles = [Depends(require_roles(*ROLES))]
+_staff = [Depends(require_roles(*STAFF))]
 _admin = [Depends(require_roles(ADMIN))]
 
 app.include_router(
@@ -55,6 +63,12 @@ app.include_router(
     prefix="/api/ledger",
     tags=["ledger"],
     dependencies=_admin,
+)
+app.include_router(
+    order_book.router,
+    prefix="/api/order-book",
+    tags=["order-book"],
+    dependencies=_all_roles,
 )
 app.include_router(
     users.me_router, prefix="/api/me", tags=["users"], dependencies=_all_roles
