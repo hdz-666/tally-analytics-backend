@@ -61,6 +61,10 @@ ACCESS = [
     ("GET", "/api/profit/pct-costs", {ADMIN}),
     ("POST", "/api/profit/pct-costs", {ADMIN}),
     ("DELETE", "/api/profit/pct-costs/1", {ADMIN}),
+    ("GET", "/api/folder-analysis", {ADMIN}),
+    ("PUT", "/api/folder-analysis/matches", {ADMIN}),
+    ("POST", "/api/folder-analysis/matches/reject", {ADMIN}),
+    ("DELETE", "/api/folder-analysis/matches?retailer=A", {ADMIN}),
     ("GET", "/api/ledger/pnl", {ADMIN}),
     ("POST", "/api/ledger/refresh", {ADMIN}),
     ("GET", "/api/users", {ADMIN}),
@@ -71,6 +75,8 @@ ACCESS = [
     ("DELETE", "/api/order-book/catalogs/1", {ADMIN}),
     ("GET", "/api/order-book/records", ALL),
     ("GET", "/api/order-book/clients", ALL),
+    ("POST", "/api/order-book/records/dispatch", ALL),
+    ("POST", "/api/order-book/records/slips-printed", ALL),
 ]
 
 

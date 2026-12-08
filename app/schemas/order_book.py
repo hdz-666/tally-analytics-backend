@@ -4,7 +4,9 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 CatalogType = Literal["folder", "box"]
-RecordStatus = Literal["sent", "received", "returned"]
+# queued = ordered but not dispatched yet: no sent date, and it doesn't touch
+# catalog stock until it's dispatched.
+RecordStatus = Literal["queued", "sent", "received", "returned"]
 # Whether the catalog is still at the retailer's shop, as last checked.
 Presence = Literal["present", "missing", "unknown"]
 
@@ -41,7 +43,10 @@ class CatalogSchema(CatalogIn):
 # ── distribution records ─────────────────────────────────────────────────────
 
 class RecordIn(BaseModel):
-    sent_on: date
+    # Required once dispatched; empty while queued.
+    sent_on: date | None = None
+    # When the order was taken; defaults to today for queued orders.
+    ordered_on: date | None = None
     catalog_id: int
     retailer: str = Field(min_length=1, max_length=1024)
     location: str | None = Field(None, max_length=256)
@@ -59,6 +64,18 @@ class RecordIn(BaseModel):
             raise ValueError("Returned quantity exceeds the quantity sent")
         return self
 
+    @model_validator(mode="after")
+    def check_dispatch(self):
+        if self.status == "queued":
+            if self.returned_qty:
+                raise ValueError("An order still to dispatch can't have returns")
+            # Not sent yet, so no sent date; the order date defaults to today.
+            self.sent_on = None
+            self.ordered_on = self.ordered_on or date.today()
+        elif self.sent_on is None:
+            raise ValueError("Date sent is required once dispatched")
+        return self
+
 
 class RecordSchema(RecordIn):
     id: int
@@ -66,11 +83,34 @@ class RecordSchema(RecordIn):
     stock_group: str | None = None
     created_by: str | None = None
     created_at: datetime
+    # When this order's dispatch slip was last printed.
+    slip_printed_at: datetime | None = None
+
+    # Stored rows are trusted as-is (older records have no order date).
+    @model_validator(mode="after")
+    def check_dispatch(self):
+        return self
 
 
 class RecordSaveResult(BaseModel):
     record: RecordSchema
     # e.g. "Zurich Season 8 folder stock is now -2 ..."
+    warnings: list[str] = []
+
+
+class RecordIdsIn(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class DispatchIn(RecordIdsIn):
+    # Defaults to today.
+    sent_on: date | None = None
+
+
+class DispatchResult(BaseModel):
+    dispatched: int
+    # Selected records that weren't queued (already dispatched).
+    skipped: int
     warnings: list[str] = []
 
 
