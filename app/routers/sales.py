@@ -2,12 +2,14 @@ from fastapi import APIRouter, Depends, Query
 from datetime import date
 import asyncpg
 
-from app.core.auth import Principal, get_principal
+from app.core.auth import COMPANY_EXEC, Principal, get_principal
 from app.core.database import get_conn
 from app.repositories import sales_repo, sales_area_repo
 from app.schemas.sales import (
     MonthlySalesSchema,
     GroupSalesSchema,
+    LedgerInvoiceLineSchema,
+    LedgerSalesSchema,
     TopMoverSchema,
 )
 from app.schemas.sales_area import (
@@ -25,12 +27,13 @@ async def monthly_sales(
     item: str | None = None,
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
+    party: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_repo.get_monthly_sales(
-            c, item, from_date, to_date, principal.group_scope
+            c, item, from_date, to_date, principal.group_scope, party
         )
 
 
@@ -38,13 +41,50 @@ async def monthly_sales(
 async def sales_by_group(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
+    party: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_repo.get_sales_by_group(
-            c, from_date, to_date, principal.group_scope
+            c, from_date, to_date, principal.group_scope, party
         )
+
+
+@router.get("/ledgers", response_model=list[LedgerSalesSchema])
+async def ledger_sales(
+    from_date: date | None = Query(None),
+    to_date: date | None = Query(None),
+    stock_group: list[str] | None = Query(None),
+    conn: asyncpg.Connection = Depends(get_conn),
+    principal: Principal = Depends(get_principal),
+):
+    async with conn as c:
+        return await sales_repo.get_ledger_sales(
+            c, from_date, to_date, stock_group, principal.group_scope
+        )
+
+
+# The ledger goes in the query string: party names can contain "/".
+@router.get(
+    "/ledgers/invoices", response_model=list[LedgerInvoiceLineSchema]
+)
+async def ledger_invoices(
+    party: str = Query(..., min_length=1),
+    from_date: date | None = Query(None),
+    to_date: date | None = Query(None),
+    stock_group: list[str] | None = Query(None),
+    conn: asyncpg.Connection = Depends(get_conn),
+    principal: Principal = Depends(get_principal),
+):
+    async with conn as c:
+        lines = await sales_repo.get_ledger_invoices(
+            c, party, from_date, to_date, stock_group, principal.group_scope
+        )
+    if principal.role == COMPANY_EXEC:
+        # Company execs see sales totals, not per-line amounts.
+        lines = [line.model_copy(update={"amount": None}) for line in lines]
+    return lines
 
 
 @router.get("/top-movers", response_model=list[TopMoverSchema])

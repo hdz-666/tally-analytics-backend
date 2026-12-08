@@ -1,3 +1,4 @@
+from datetime import date
 from unittest.mock import AsyncMock
 
 import pytest
@@ -41,10 +42,25 @@ ACCESS = [
     ("GET", "/api/sales/by-area", ALL),
     ("GET", "/api/sales/pincodes", ALL),
     ("GET", "/api/sales/clients/Acme/items", ALL),
+    ("GET", "/api/sales/ledgers", ALL),
+    ("GET", "/api/sales/ledgers/invoices?party=Acme", ALL),
     ("GET", "/api/forecast/reorder-alerts", STAFF),
     ("GET", "/api/forecast/items", {ADMIN}),
     ("POST", "/api/forecast/run", {ADMIN}),
     ("GET", "/api/purchases/by-group", {ADMIN}),
+    ("GET", "/api/purchases/suppliers", {ADMIN}),
+    ("GET", "/api/purchases/items", {ADMIN}),
+    ("GET", "/api/profit/report", {ADMIN}),
+    ("GET", "/api/profit/loans", {ADMIN}),
+    ("DELETE", "/api/profit/loans/1", {ADMIN}),
+    ("GET", "/api/profit/overheads", {ADMIN}),
+    ("GET", "/api/profit/cost-prices", {ADMIN}),
+    ("DELETE", "/api/profit/cost-prices/1", {ADMIN}),
+    ("GET", "/api/profit/direct-costs", {ADMIN}),
+    ("DELETE", "/api/profit/direct-costs/1", {ADMIN}),
+    ("GET", "/api/profit/pct-costs", {ADMIN}),
+    ("POST", "/api/profit/pct-costs", {ADMIN}),
+    ("DELETE", "/api/profit/pct-costs/1", {ADMIN}),
     ("GET", "/api/ledger/pnl", {ADMIN}),
     ("POST", "/api/ledger/refresh", {ADMIN}),
     ("GET", "/api/users", {ADMIN}),
@@ -99,6 +115,8 @@ def last_query_args(mock_conn):
     "/api/sales/by-area/Pune/clients",
     "/api/sales/by-area/Pune/pincodes",
     "/api/sales/clients/Acme/items",
+    "/api/sales/monthly?party=Acme",
+    "/api/sales/by-group?party=Acme",
 ])
 async def test_company_exec_sales_are_scoped(
     client, mock_conn, as_principal, path
@@ -236,3 +254,31 @@ async def test_principal_and_route_use_separate_connections(mocker):
     finally:
         app.dependency_overrides.clear()
     assert response.status_code == 200
+
+
+async def test_company_exec_ledgers_are_scoped(
+    client, mock_conn, as_principal
+):
+    as_principal(principal_for(COMPANY_EXEC, groups=("Gloirio",)))
+    await client.get("/api/sales/ledgers")
+    sql, *args = mock_conn.fetch.call_args.args
+    assert "si.parent = ANY($1)" in sql
+    assert args == [["Gloirio"]]
+
+
+async def test_company_exec_invoice_lines_hide_amounts(
+    client, mock_conn, as_principal
+):
+    as_principal(principal_for(COMPANY_EXEC, groups=("Gloirio",)))
+    mock_conn.fetch.return_value = [{
+        "voucher_id": "g-1", "sold_on": date(2026, 11, 12),
+        "voucher_number": "TI/1", "voucher_type": "Tax Invoice",
+        "item": "Tee", "stock_group": "Gloirio", "qty": 2.0,
+        "amount": 500.0,
+    }]
+    data = (await client.get(
+        "/api/sales/ledgers/invoices?party=Acme"
+    )).json()
+    assert data[0]["amount"] is None and data[0]["qty"] == 2.0
+    sql, *args = mock_conn.fetch.call_args.args
+    assert args == ["Acme", ["Gloirio"]]

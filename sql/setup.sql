@@ -16,6 +16,7 @@
 --   2. public stock / sales views     (tallydb)
 --   3. public area-wise sales         (tallydb + party_area)
 --   4. tallypnl ledger & P&L          (tallypnl; COGS from tallydb)
+--   4B. Gross profit settings         (cost prices, freight etc.; run alone)
 --   5. Folder order book              (catalogs + distribution log)
 --   6. Access control                 (app roles; lock down the Data API)
 --   7. Refresh — run after every data sync
@@ -576,6 +577,37 @@ JOIN (
     FROM public.stock_forecast
     ORDER BY item, created_at DESC
 ) sf ON sf.item = cs.name;
+
+
+-- ─────────────────────────────────────────────
+-- 7. Monthly sales per party (ledger) × item — Company A
+-- Same voucher/quantity filters as v_sales_monthly, kept per party so the
+-- Sales page can filter by ledger. Unlike v_sales_by_area it includes every
+-- party, geocoded or not.
+-- ─────────────────────────────────────────────
+CREATE MATERIALIZED VIEW IF NOT EXISTS public.v_sales_by_party AS
+SELECT
+    DATE_TRUNC('month', v.date)::date   AS month,
+    v.party_name,
+    i.item,
+    si.parent                           AS stock_group,
+    SUM(ABS(i.quantity))                AS sold_qty,
+    SUM(ABS(i.amount))                  AS sold_amount
+FROM tallydb.trn_voucher v
+JOIN tallydb.trn_inventory i     ON i.guid = v.guid
+LEFT JOIN tallydb.mst_stock_item si ON si.name = i.item
+WHERE v.voucher_type IN (
+        SELECT name FROM tallydb.mst_vouchertype WHERE parent = 'Sales'
+    )
+  AND i.quantity < 0
+  AND COALESCE(v.party_name, '') <> ''
+GROUP BY 1, 2, 3, 4
+WITH DATA;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_v_sales_by_party_uk
+    ON public.v_sales_by_party (month, party_name, item);
+CREATE INDEX IF NOT EXISTS idx_v_sales_by_party_party
+    ON public.v_sales_by_party (party_name, month);
 
 
 -- ###############################################################################
@@ -1207,6 +1239,69 @@ ORDER BY m.month;
 
 
 -- ###############################################################################
+-- PART 4B — Gross profit settings (tallypnl)
+-- ###############################################################################
+-- Edited from the app's Gross Profit page (admin only). Safe to run on its
+-- own: it only adds tables/columns and touches no views or data.
+--
+-- Product cost comes from cost_prices first, then Tally's average purchase
+-- rate. A rule targets one item, one stock group (and its sub-groups), or —
+-- with both NULL — every product. The most specific rule wins.
+-- Direct costs (freight, packing, commission…) are per-product cost lines;
+-- every matching rule applies and they add up.
+-- Overheads (manual_costs), loans (loan_config) and % of sales costs
+-- (pct_costs) come off gross profit month by month to give net profit.
+
+ALTER TABLE tallypnl.loan_config
+    ADD COLUMN IF NOT EXISTS annual_rate_pct numeric(7,4);
+
+CREATE TABLE IF NOT EXISTS tallypnl.cost_prices (
+    id          bigserial PRIMARY KEY,
+    item        varchar(1024),
+    stock_group varchar(1024),
+    -- per_unit: ₹ per unit (items only); pct_sales: cost = % of sale value
+    basis       varchar(16)    NOT NULL CHECK (basis IN ('per_unit', 'pct_sales')),
+    value       numeric(15,4)  NOT NULL CHECK (value >= 0),
+    notes       varchar(512),
+    updated_at  timestamptz    NOT NULL DEFAULT now(),
+    CHECK (item IS NULL OR stock_group IS NULL),
+    CHECK (basis = 'pct_sales' OR item IS NOT NULL)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cost_prices_target
+    ON tallypnl.cost_prices (COALESCE(item, ''), COALESCE(stock_group, ''));
+
+CREATE TABLE IF NOT EXISTS tallypnl.direct_costs (
+    id          bigserial PRIMARY KEY,
+    name        varchar(64)    NOT NULL,
+    -- pct_sales: % of sale value; pct_cost: % of product cost; per_unit: ₹/unit
+    basis       varchar(16)    NOT NULL
+                CHECK (basis IN ('pct_sales', 'pct_cost', 'per_unit')),
+    rate        numeric(15,4)  NOT NULL CHECK (rate >= 0),
+    stock_group varchar(1024),  -- NULL = every product
+    notes       varchar(512),
+    updated_at  timestamptz    NOT NULL DEFAULT now()
+);
+
+-- Overheads / interest typed as a % of each month's sales (before tax),
+-- optionally limited to a range of months (NULL = open-ended).
+CREATE TABLE IF NOT EXISTS tallypnl.pct_costs (
+    id          bigserial PRIMARY KEY,
+    name        varchar(64)   NOT NULL,
+    kind        varchar(16)   NOT NULL CHECK (kind IN ('overhead', 'interest')),
+    pct         numeric(7,4)  NOT NULL CHECK (pct >= 0 AND pct <= 100),
+    from_month  date,
+    to_month    date,
+    notes       varchar(512),
+    updated_at  timestamptz   NOT NULL DEFAULT now(),
+    CHECK (from_month IS NULL OR to_month IS NULL OR to_month >= from_month)
+);
+
+ALTER TABLE tallypnl.cost_prices  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tallypnl.direct_costs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tallypnl.pct_costs    ENABLE ROW LEVEL SECURITY;
+
+
+-- ###############################################################################
 -- PART 5 — Folder order book (catalog distribution log)
 -- ###############################################################################
 -- Catalogs are the printed samples sent to retailers, as folders or boxes.
@@ -1359,6 +1454,7 @@ GRANT SELECT ON public.user_roles, public.user_categories TO authenticated;
 -- REFRESH MATERIALIZED VIEW CONCURRENTLY public.v_sales_by_group;
 -- REFRESH MATERIALIZED VIEW CONCURRENTLY public.v_purchase_by_group;
 -- REFRESH MATERIALIZED VIEW CONCURRENTLY public.v_top_moving_items;
+-- REFRESH MATERIALIZED VIEW CONCURRENTLY public.v_sales_by_party;
 -- REFRESH MATERIALIZED VIEW CONCURRENTLY public.v_sales_by_area;   -- also after running geocode_parties.py
 --
 -- Company B (tallypnl) — plain REFRESH: these are created WITH NO DATA, and
