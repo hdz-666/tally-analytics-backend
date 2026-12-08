@@ -1340,7 +1340,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_catalogs_name
 
 CREATE TABLE IF NOT EXISTS public.catalog_records (
     id                  bigserial PRIMARY KEY,
-    sent_on             date NOT NULL,
+    -- Empty while the order is queued (not dispatched yet).
+    sent_on             date,
+    -- When the order was taken; set for queued orders.
+    ordered_on          date,
     -- RESTRICT: a catalog with records can't be deleted.
     catalog_id          bigint NOT NULL
                         REFERENCES public.catalogs(id) ON DELETE RESTRICT,
@@ -1352,8 +1355,10 @@ CREATE TABLE IF NOT EXISTS public.catalog_records (
     qty                 integer NOT NULL CHECK (qty > 0),
     returned_qty        integer NOT NULL DEFAULT 0
                         CHECK (returned_qty >= 0 AND returned_qty <= qty),
+    -- queued = ordered, not dispatched: takes no stock until it's sent.
     status              text NOT NULL DEFAULT 'sent'
-                        CHECK (status IN ('sent', 'received', 'returned')),
+                        CHECK (status IN ('queued', 'sent', 'received',
+                                          'returned')),
     -- Is the catalog still at the retailer's shop, as last checked?
     presence            text NOT NULL DEFAULT 'unknown'
                         CHECK (presence IN ('present', 'missing', 'unknown')),
@@ -1362,10 +1367,32 @@ CREATE TABLE IF NOT EXISTS public.catalog_records (
     -- Set by the spreadsheet importer so re-running it skips rows it has
     -- already loaded; NULL for records entered in the app.
     import_key          text UNIQUE,
+    -- Last time this order's dispatch slip was printed.
+    slip_printed_at     timestamptz,
     created_by          uuid REFERENCES auth.users(id) ON DELETE SET NULL,
     created_at          timestamptz NOT NULL DEFAULT now(),
     updated_at          timestamptz NOT NULL DEFAULT now()
 );
+
+-- Dispatch queue (added after the first release): bring an existing
+-- catalog_records table up to date. Safe to re-run.
+ALTER TABLE public.catalog_records ALTER COLUMN sent_on DROP NOT NULL;
+ALTER TABLE public.catalog_records ADD COLUMN IF NOT EXISTS ordered_on date;
+ALTER TABLE public.catalog_records
+    ADD COLUMN IF NOT EXISTS slip_printed_at timestamptz;
+ALTER TABLE public.catalog_records
+    DROP CONSTRAINT IF EXISTS catalog_records_status_check;
+ALTER TABLE public.catalog_records
+    ADD CONSTRAINT catalog_records_status_check
+    CHECK (status IN ('queued', 'sent', 'received', 'returned'));
+-- Everything but a queued order has a sent date.
+ALTER TABLE public.catalog_records
+    DROP CONSTRAINT IF EXISTS catalog_records_sent_on_check;
+ALTER TABLE public.catalog_records
+    ADD CONSTRAINT catalog_records_sent_on_check
+    CHECK (status = 'queued' OR sent_on IS NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_catalog_records_queued
+    ON public.catalog_records (ordered_on) WHERE status = 'queued';
 
 CREATE INDEX IF NOT EXISTS idx_catalog_records_catalog
     ON public.catalog_records (catalog_id);

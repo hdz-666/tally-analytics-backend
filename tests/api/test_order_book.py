@@ -20,7 +20,8 @@ RECORD_BODY = {
 }
 
 RECORD_ROW = {
-    "id": 7, "sent_on": date(2026, 10, 5), "catalog_id": 1,
+    "id": 7, "sent_on": date(2026, 10, 5), "ordered_on": None,
+    "catalog_id": 1, "slip_printed_at": None,
     "retailer": "Jaina Foam", "location": "Aaron", "type": "folder",
     "qty": 3, "returned_qty": 0, "status": "sent", "presence": "unknown",
     "presence_checked_on": None, "notes": None, "created_at": CREATED,
@@ -181,7 +182,7 @@ async def test_update_record_puts_old_copies_back_first(client, mock_conn):
         {"stock_group": "Gloirio"},                  # record scope
         {"stock_group": "Gloirio"},                  # catalog scope
         {"catalog_id": 2, "type": "box", "qty": 5,
-         "returned_qty": 1},                         # old record
+         "returned_qty": 1, "status": "sent"},       # old record
         {"name": "Old", "stock": 9},                 # return 4 boxes
         {"name": "Zurich Season 8", "stock": 47},    # take 3 folders
     ]
@@ -196,7 +197,8 @@ async def test_update_record_puts_old_copies_back_first(client, mock_conn):
 async def test_delete_record_returns_copies(client, mock_conn):
     mock_conn.fetchrow.side_effect = [
         {"stock_group": "Gloirio"},
-        {"catalog_id": 1, "type": "folder", "qty": 3, "returned_qty": 0},
+        {"catalog_id": 1, "type": "folder", "qty": 3, "returned_qty": 0,
+         "status": "sent"},
         {"name": "Z", "stock": 50},
     ]
     response = await client.delete("/api/order-book/records/7")
@@ -275,3 +277,133 @@ async def test_clients_include_location_and_scope(
     assert data == [{"name": "Acme", "location": "Indore"}]
     args = mock_conn.fetch.call_args.args
     assert args[1:] == ((["Gloirio"],) if role == COMPANY_EXEC else ())
+
+
+# ── dispatch queue ───────────────────────────────────────────────────────────
+
+QUEUED_BODY = {**RECORD_BODY, "status": "queued", "sent_on": None}
+QUEUED_ROW = {**RECORD_ROW, "status": "queued", "sent_on": None,
+              "ordered_on": date(2026, 12, 1)}
+
+
+async def test_queued_order_takes_no_stock(client, mock_conn):
+    mock_conn.fetchrow.side_effect = [{"stock_group": "Gloirio"}]
+    mock_conn.fetchval.return_value = 7
+    mock_conn.fetch.return_value = [QUEUED_ROW]
+    response = await client.post("/api/order-book/records", json=QUEUED_BODY)
+    assert response.status_code == 201, response.text
+    assert response.json()["record"]["status"] == "queued"
+    # Only the catalog scope lookup: no stock UPDATE for a queued order.
+    assert mock_conn.fetchrow.call_count == 1
+    insert_args = mock_conn.fetchval.call_args.args
+    assert insert_args[1] is None            # sent_on
+    assert insert_args[2] == date.today()    # ordered_on defaults to today
+
+
+async def test_dispatched_record_needs_a_sent_date(client):
+    body = {**RECORD_BODY, "sent_on": None}
+    response = await client.post("/api/order-book/records", json=body)
+    assert response.status_code == 422
+    assert "Date sent is required" in response.text
+
+
+async def test_queued_order_cannot_have_returns(client):
+    body = {**QUEUED_BODY, "returned_qty": 1}
+    response = await client.post("/api/order-book/records", json=body)
+    assert response.status_code == 422
+
+
+async def test_sending_a_queued_order_by_edit_takes_stock(client, mock_conn):
+    mock_conn.fetchrow.side_effect = [
+        {"stock_group": "Gloirio"},                  # record scope
+        {"stock_group": "Gloirio"},                  # catalog scope
+        {"catalog_id": 1, "type": "folder", "qty": 3,
+         "returned_qty": 0, "status": "queued"},     # old: queued
+        {"name": "Zurich Season 8", "stock": 47},    # take 3 folders
+    ]
+    mock_conn.fetch.return_value = [RECORD_ROW]
+    response = await client.put("/api/order-book/records/7", json=RECORD_BODY)
+    assert response.status_code == 200, response.text
+    calls = mock_conn.fetchrow.call_args_list
+    # Nothing put back for the queued order; 3 taken for the sent one.
+    assert len(calls) == 4
+    assert calls[3].args[1:] == (1, 3)
+
+
+async def test_dispatch_marks_queued_orders_sent(client, mock_conn):
+    mock_conn.fetch.side_effect = [
+        [{"id": 7, "stock_group": "Gloirio"},
+         {"id": 8, "stock_group": "Gloirio"},
+         {"id": 9, "stock_group": "Gloirio"}],     # scope check
+        [{"id": 7, "catalog_id": 1, "type": "folder", "qty": 3},
+         {"id": 8, "catalog_id": 1, "type": "box", "qty": 1}],  # 9 not queued
+    ]
+    mock_conn.fetchrow.side_effect = [
+        {"name": "Zurich Season 8", "stock": 47},
+        {"name": "Zurich Season 8", "stock": -1},
+    ]
+    response = await client.post(
+        "/api/order-book/records/dispatch",
+        json={"ids": [7, 8, 9], "sent_on": "2026-12-08"},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert (body["dispatched"], body["skipped"]) == (2, 1)
+    [warning] = body["warnings"]
+    assert "box stock is now -1" in warning
+    update_sql, ids, sent_on = mock_conn.execute.call_args.args
+    assert "status = 'sent'" in update_sql
+    assert ids == [7, 8] and sent_on == date(2026, 12, 8)
+
+
+async def test_dispatch_defaults_to_today(client, mock_conn):
+    mock_conn.fetch.side_effect = [
+        [{"id": 7, "stock_group": "Gloirio"}],
+        [{"id": 7, "catalog_id": 1, "type": "folder", "qty": 3}],
+    ]
+    mock_conn.fetchrow.return_value = {"name": "Z", "stock": 10}
+    response = await client.post(
+        "/api/order-book/records/dispatch", json={"ids": [7]}
+    )
+    assert response.status_code == 200
+    assert mock_conn.execute.call_args.args[2] == date.today()
+
+
+async def test_dispatch_out_of_scope_record_is_404(
+    client, mock_conn, as_principal
+):
+    as_principal(company_exec())
+    mock_conn.fetch.return_value = [
+        {"id": 7, "stock_group": "Gloirio"},
+        {"id": 8, "stock_group": "Trend"},
+    ]
+    response = await client.post(
+        "/api/order-book/records/dispatch", json={"ids": [7, 8]}
+    )
+    assert response.status_code == 404
+    mock_conn.execute.assert_not_called()
+
+
+async def test_dispatch_needs_ids(client):
+    response = await client.post(
+        "/api/order-book/records/dispatch", json={"ids": []}
+    )
+    assert response.status_code == 422
+
+
+async def test_mark_slips_printed(client, mock_conn):
+    mock_conn.fetch.return_value = [{"id": 7, "stock_group": "Gloirio"}]
+    response = await client.post(
+        "/api/order-book/records/slips-printed", json={"ids": [7]}
+    )
+    assert response.status_code == 204
+    sql, ids = mock_conn.execute.call_args.args
+    assert "slip_printed_at = now()" in sql and ids == [7]
+
+
+async def test_missing_record_slip_is_404(client, mock_conn):
+    mock_conn.fetch.return_value = []
+    response = await client.post(
+        "/api/order-book/records/slips-printed", json={"ids": [99]}
+    )
+    assert response.status_code == 404

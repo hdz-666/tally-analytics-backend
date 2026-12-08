@@ -16,7 +16,10 @@ from app.schemas.order_book import (
     CatalogIn,
     CatalogSchema,
     ClientSchema,
+    DispatchIn,
+    DispatchResult,
     PresenceIn,
+    RecordIdsIn,
     RecordIn,
     RecordSaveResult,
     RecordSchema,
@@ -192,6 +195,53 @@ async def update_record(
     principal: Principal = Depends(get_principal),
 ):
     return await _save(conn, principal, body, record_id)
+
+
+async def _check_records(
+    conn: asyncpg.Connection, principal: Principal, ids: list[int]
+) -> None:
+    """Every id must exist and be in the user's categories (404 otherwise,
+    as for single records)."""
+    groups = await order_book_repo.get_record_groups(conn, ids)
+    for i in ids:
+        if i not in groups or not _in_scope(principal, groups[i]):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Record {i} not found",
+            )
+
+
+@router.post("/records/dispatch", response_model=DispatchResult)
+async def dispatch_records(
+    body: DispatchIn,
+    conn: asyncpg.Connection = Depends(get_conn),
+    principal: Principal = Depends(get_principal),
+):
+    """Mark queued orders as sent (default today) and take their copies
+    out of catalog stock."""
+    async with conn as c:
+        await _check_records(c, principal, body.ids)
+        dispatched, skipped, warnings = (
+            await order_book_repo.dispatch_records(
+                c, body.ids, body.sent_on or date.today()
+            )
+        )
+    return DispatchResult(
+        dispatched=dispatched, skipped=skipped, warnings=warnings
+    )
+
+
+@router.post(
+    "/records/slips-printed", status_code=status.HTTP_204_NO_CONTENT
+)
+async def mark_slips_printed(
+    body: RecordIdsIn,
+    conn: asyncpg.Connection = Depends(get_conn),
+    principal: Principal = Depends(get_principal),
+):
+    async with conn as c:
+        await _check_records(c, principal, body.ids)
+        await order_book_repo.mark_slips_printed(c, body.ids)
 
 
 @router.patch(

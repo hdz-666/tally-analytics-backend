@@ -71,6 +71,8 @@ ACCESS = [
     ("DELETE", "/api/order-book/catalogs/1", {ADMIN}),
     ("GET", "/api/order-book/records", ALL),
     ("GET", "/api/order-book/clients", ALL),
+    ("POST", "/api/order-book/records/dispatch", ALL),
+    ("POST", "/api/order-book/records/slips-printed", ALL),
 ]
 
 
