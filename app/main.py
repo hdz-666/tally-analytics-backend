@@ -7,6 +7,7 @@ from app.core.config import settings
 from app.core.database import create_pool, close_pool
 from app.core.auth import ADMIN, ROLES, STAFF, require_roles
 from app.routers import (
+    folder_analysis,
     forecast,
     ledger,
     order_book,
@@ -69,6 +70,12 @@ app.include_router(
     profit.router,
     prefix="/api/profit",
     tags=["profit"],
+    dependencies=_admin,
+)
+app.include_router(
+    folder_analysis.router,
+    prefix="/api/folder-analysis",
+    tags=["folder-analysis"],
     dependencies=_admin,
 )
 app.include_router(

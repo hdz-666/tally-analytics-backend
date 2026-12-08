@@ -18,6 +18,7 @@
 --   4. tallypnl ledger & P&L          (tallypnl; COGS from tallydb)
 --   4B. Gross profit settings         (cost prices, freight etc.; run alone)
 --   5. Folder order book              (catalogs + distribution log)
+--   5B. Folder sales analysis         (retailer ↔ party links; run alone)
 --   6. Access control                 (app roles; lock down the Data API)
 --   7. Refresh — run after every data sync
 --
@@ -1405,6 +1406,31 @@ CREATE INDEX IF NOT EXISTS idx_catalog_records_retailer
 -- policies keeps the Data API out even if a grant slips back in.
 ALTER TABLE public.catalogs        ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.catalog_records ENABLE ROW LEVEL SECURITY;
+
+
+-- ###############################################################################
+-- PART 5B — Folder sales analysis: retailer ↔ Tally party links (run alone)
+-- ###############################################################################
+-- Folder records name the retailer as typed text; Tally has no shared party
+-- ID. The app suggests a Tally party by fuzzy name match and an admin
+-- confirms or rejects it. Each decision is one row here:
+--   confirmed — this retailer IS this party (at most one per retailer)
+--   rejected  — this retailer is NOT this party (never suggested again)
+-- Exact name matches link automatically and need no row.
+
+CREATE TABLE IF NOT EXISTS public.folder_party_matches (
+    retailer    text        NOT NULL,
+    party_name  text        NOT NULL,
+    status      text        NOT NULL CHECK (status IN ('confirmed', 'rejected')),
+    decided_by  uuid,
+    decided_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (retailer, party_name)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_folder_party_matches_confirmed
+    ON public.folder_party_matches (retailer) WHERE status = 'confirmed';
+
+ALTER TABLE public.folder_party_matches ENABLE ROW LEVEL SECURITY;
 
 
 -- ###############################################################################
