@@ -128,6 +128,7 @@ async def test_create_record_takes_stock(client, mock_conn):
     mock_conn.fetchrow.side_effect = [
         {"stock_group": "Gloirio"},
         {"name": "Zurich Season 8", "stock": 47},
+        None,  # no dealer yet
     ]
     mock_conn.fetchval.return_value = 7
     mock_conn.fetch.return_value = [RECORD_ROW]
@@ -147,6 +148,7 @@ async def test_negative_stock_saves_with_warning(client, mock_conn):
     mock_conn.fetchrow.side_effect = [
         {"stock_group": "Gloirio"},
         {"name": "Zurich Season 8", "stock": -2},
+        None,  # no dealer yet
     ]
     mock_conn.fetchval.return_value = 7
     mock_conn.fetch.return_value = [RECORD_ROW]
@@ -158,7 +160,7 @@ async def test_negative_stock_saves_with_warning(client, mock_conn):
 
 async def test_untracked_stock_saves_without_warning(client, mock_conn):
     # UPDATE ... WHERE stock IS NOT NULL matches nothing → None
-    mock_conn.fetchrow.side_effect = [{"stock_group": "Gloirio"}, None]
+    mock_conn.fetchrow.side_effect = [{"stock_group": "Gloirio"}, None, None]
     mock_conn.fetchval.return_value = 7
     mock_conn.fetch.return_value = [RECORD_ROW]
     response = await client.post("/api/order-book/records", json=RECORD_BODY)
@@ -168,6 +170,7 @@ async def test_untracked_stock_saves_without_warning(client, mock_conn):
 async def test_returned_copies_are_not_taken_from_stock(client, mock_conn):
     mock_conn.fetchrow.side_effect = [
         {"stock_group": "Gloirio"}, {"name": "Z", "stock": 10},
+        None,  # no dealer yet
     ]
     mock_conn.fetchval.return_value = 7
     mock_conn.fetch.return_value = [RECORD_ROW]
@@ -185,6 +188,7 @@ async def test_update_record_puts_old_copies_back_first(client, mock_conn):
          "returned_qty": 1, "status": "sent"},       # old record
         {"name": "Old", "stock": 9},                 # return 4 boxes
         {"name": "Zurich Season 8", "stock": 47},    # take 3 folders
+        {"id": 4, "tally_party": None},              # existing dealer
     ]
     mock_conn.fetch.return_value = [RECORD_ROW]
     response = await client.put("/api/order-book/records/7", json=RECORD_BODY)
@@ -287,14 +291,14 @@ QUEUED_ROW = {**RECORD_ROW, "status": "queued", "sent_on": None,
 
 
 async def test_queued_order_takes_no_stock(client, mock_conn):
-    mock_conn.fetchrow.side_effect = [{"stock_group": "Gloirio"}]
+    mock_conn.fetchrow.side_effect = [{"stock_group": "Gloirio"}, None]
     mock_conn.fetchval.return_value = 7
     mock_conn.fetch.return_value = [QUEUED_ROW]
     response = await client.post("/api/order-book/records", json=QUEUED_BODY)
     assert response.status_code == 201, response.text
     assert response.json()["record"]["status"] == "queued"
-    # Only the catalog scope lookup: no stock UPDATE for a queued order.
-    assert mock_conn.fetchrow.call_count == 1
+    # Catalog scope and dealer lookups only: no stock UPDATE when queued.
+    assert mock_conn.fetchrow.call_count == 2
     insert_args = mock_conn.fetchval.call_args.args
     assert insert_args[1] is None            # sent_on
     assert insert_args[2] == date.today()    # ordered_on defaults to today
@@ -320,13 +324,14 @@ async def test_sending_a_queued_order_by_edit_takes_stock(client, mock_conn):
         {"catalog_id": 1, "type": "folder", "qty": 3,
          "returned_qty": 0, "status": "queued"},     # old: queued
         {"name": "Zurich Season 8", "stock": 47},    # take 3 folders
+        {"id": 4, "tally_party": None},              # existing dealer
     ]
     mock_conn.fetch.return_value = [RECORD_ROW]
     response = await client.put("/api/order-book/records/7", json=RECORD_BODY)
     assert response.status_code == 200, response.text
     calls = mock_conn.fetchrow.call_args_list
     # Nothing put back for the queued order; 3 taken for the sent one.
-    assert len(calls) == 4
+    assert len(calls) == 5  # the last is the dealer lookup
     assert calls[3].args[1:] == (1, 3)
 
 
@@ -407,3 +412,41 @@ async def test_missing_record_slip_is_404(client, mock_conn):
         "/api/order-book/records/slips-printed", json={"ids": [99]}
     )
     assert response.status_code == 404
+
+
+async def test_saving_a_record_files_it_under_its_dealer(client, mock_conn):
+    mock_conn.fetchrow.side_effect = [
+        {"stock_group": "Gloirio"},
+        {"name": "Zurich Season 8", "stock": 47},
+        None,  # no dealer yet
+    ]
+    # dealer INSERT -> 42, then the record INSERT -> 7
+    mock_conn.fetchval.side_effect = [42, 7]
+    mock_conn.fetch.return_value = [RECORD_ROW]
+    response = await client.post("/api/order-book/records", json=RECORD_BODY)
+    assert response.status_code == 201
+    lookup = mock_conn.fetchrow.call_args_list[-1]
+    assert "FROM public.dealers" in lookup.args[0]
+    assert lookup.args[1:] == ("Jaina Foam", "Aaron")
+    dealer_call, insert_call = mock_conn.fetchval.call_args_list
+    assert "INSERT INTO public.dealers" in dealer_call.args[0]
+    assert "ON CONFLICT ((upper(name)), (upper(COALESCE(location, ''))))" in (
+        " ".join(dealer_call.args[0].split())
+    )
+    assert dealer_call.args[3] is None  # never links a ledger by itself
+    assert "dealer_id" in insert_call.args[0]
+    assert insert_call.args[13] == 42
+
+
+async def test_known_dealer_is_reused_without_insert(client, mock_conn):
+    mock_conn.fetchrow.side_effect = [
+        {"stock_group": "Gloirio"},
+        {"name": "Zurich Season 8", "stock": 47},
+        {"id": 42, "tally_party": "JAINA FOAM AARON"},
+    ]
+    mock_conn.fetchval.return_value = 7
+    mock_conn.fetch.return_value = [RECORD_ROW]
+    await client.post("/api/order-book/records", json=RECORD_BODY)
+    (insert,) = mock_conn.fetchval.call_args_list
+    assert "INSERT INTO public.catalog_records" in insert.args[0]
+    assert insert.args[13] == 42

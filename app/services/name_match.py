@@ -23,13 +23,35 @@ SUGGEST_AT = 60  # % confidence from which a match is offered for review
 
 
 def _words(name: str) -> list[str]:
+    """Upper-case words without punctuation. Runs of initials are joined,
+    so "M.P. PLY", "M P PLY" and "MP PLY" all read MP PLY (and "M/S"
+    reads MS, a noise word)."""
     text = name.upper().replace("&", " AND ")
-    return re.sub(r"[^A-Z0-9]+", " ", text).split()
+    words: list[str] = []
+    in_initials = False  # is words[-1] made only of single letters?
+    for w in re.sub(r"[^A-Z0-9]+", " ", text).split():
+        initial = len(w) == 1 and w.isalpha()
+        if initial and in_initials:
+            words[-1] += w
+        else:
+            words.append(w)
+            in_initials = initial
+    return words
+
+
+# Spellings that name the same thing in party names.
+_SAME = {
+    "PLYWOOD": "PLY", "PLYWOODS": "PLY", "PLYWOO": "PLY",
+    "VEENER": "VENEER", "VENEERS": "VENEER",
+    "DECORE": "DECOR", "DECORS": "DECOR",
+    "LAMINATES": "LAMINATE", "EMPORIOM": "EMPORIUM",
+}
 
 
 def normalize(name: str) -> str:
-    """Upper-case words, punctuation gone, & as AND, noise words dropped."""
-    words = _words(name)
+    """Upper-case words, punctuation gone, & as AND, noise words dropped,
+    common variants (PLYWOOD/PLY, VEENER/VENEER) made the same."""
+    words = [_SAME.get(w, w) for w in _words(name)]
     kept = [w for w in words if w not in _NOISE]
     # A name made only of noise words ("SHREE TRADERS" → keep something).
     return " ".join(kept or words)
@@ -105,64 +127,98 @@ def best_match(
     parties: list[str],
     exclude: set[str] = frozenset(),
 ) -> Candidate | None:
-    """The highest-scoring party, skipping rejected ones. Only parties
-    whose name shares a word start (first 3 letters) with the retailer's
-    name are scored — not its town, which many parties share — keeping
-    this fast with thousands of parties and tolerant of typos."""
-    starts = _starts(retailer)
-    best: Candidate | None = None
-    for party in parties:
-        if party in exclude:
-            continue
-        if starts and not starts & _starts(party):
-            continue
-        s = score(retailer, party, location)
-        if best is None or s > best.confidence:
-            best = Candidate(party, s)
-    return best
+    """The highest-scoring party, skipping rejected ones."""
+    top = top_matches(retailer, location, parties, exclude, n=1)
+    return top[0] if top else None
 
 
-def resolve_matches(
-    retailers: list[dict],
+# A hardware ledger kept beside a shop's main one: "X (H/W)", "X(HW)".
+_HW = re.compile(r"\(?\s*\bH\s*/?\s*W\b\s*\)?", re.I)
+
+
+def _hw_twin_key(party: str) -> str:
+    return normalize(_HW.sub(" ", party))
+
+
+def top_matches(
+    retailer: str,
+    location: str | None,
     parties: list[str],
-    decisions: list[dict],
-) -> list[dict]:
-    """How each retailer links to a party, in this order:
+    exclude: set[str] = frozenset(),
+    n: int = 3,
+) -> list[Candidate]:
+    """The n best parties, best first, skipping rejected ones.
 
-    1. an admin's confirmation           -> confirmed (linked)
-    2. the same name as a Tally party    -> exact (linked), unless rejected
-    3. the best fuzzy match ≥ SUGGEST_AT -> suggested (not linked yet)
-    4. nothing close enough              -> unmatched
+    First only parties whose name shares a word start (first 3 letters)
+    with the retailer's name are scored — not its town, which many parties
+    share — which keeps this fast with thousands of parties. If that finds
+    nothing worth suggesting (a misspelt first letter: WADHWANI for
+    VADHWANI), every party is scored.
 
-    retailers are dicts with retailer, location and records; decisions are
-    dicts with retailer, party_name and status (confirmed | rejected).
+    When a shop has a main ledger and a hardware "(H/W)" ledger that score
+    about the same, the main one comes first: folders and boxes are
+    laminate catalogs.
+    """
+    starts = _starts(retailer)
+
+    def scored(filtered: bool) -> list[Candidate]:
+        out = [
+            Candidate(p, score(retailer, p, location))
+            for p in parties
+            if p not in exclude
+            and not (filtered and starts and not starts & _starts(p))
+        ]
+        out.sort(key=lambda c: (-c.confidence, c.party_name))
+        return out
+
+    ranked = scored(filtered=True)
+    if not ranked or ranked[0].confidence < SUGGEST_AT:
+        ranked = scored(filtered=False)
+    if (
+        len(ranked) > 1
+        and _HW.search(ranked[0].party_name)
+        and not _HW.search(ranked[1].party_name)
+        # Same shop (same name once "(H/W)" and trade words are dropped),
+        # so a moderate score gap from the longer main name is fine.
+        and ranked[0].confidence - ranked[1].confidence <= 15
+        and _hw_twin_key(ranked[0].party_name)
+        == _hw_twin_key(ranked[1].party_name)
+    ):
+        ranked[0], ranked[1] = ranked[1], ranked[0]
+    return ranked[:n]
+
+
+def resolve_matches(dealers: list[dict], parties: list[str]) -> list[dict]:
+    """How each dealer links to a Tally ledger, in this order:
+
+    1. linked by an admin (tally_party set) -> confirmed
+    2. the same name as a Tally ledger      -> exact (linked), unless rejected
+    3. the best fuzzy match ≥ SUGGEST_AT    -> suggested (not linked yet)
+    4. nothing close enough                 -> unmatched
+
+    dealers are dicts with id, ref_id, name, location, records, tally_party
+    and rejected_parties (as dealers_repo.get_dealers returns them).
     """
     by_upper = {p.strip().upper(): p for p in parties}
-    confirmed: dict[str, str] = {}
-    rejected: dict[str, set[str]] = {}
-    for d in decisions:
-        if d["status"] == "confirmed":
-            confirmed[d["retailer"]] = d["party_name"]
-        else:
-            rejected.setdefault(d["retailer"], set()).add(d["party_name"])
-
     out = []
-    for r in retailers:
-        name, location = r["retailer"], r.get("location")
-        no = rejected.get(name, set())
+    for d in dealers:
+        name, location = d["name"], d.get("location")
+        no = set(d.get("rejected_parties") or [])
         row = {
+            "dealer_id": d["id"],
+            "ref_id": d["ref_id"],
             "retailer": name,
             "location": location,
-            "records": r["records"],
+            "records": d["records"],
             "rejected": sorted(no),
             "party_name": None,
             "confidence": None,
             "status": "unmatched",
         }
         exact = by_upper.get(name.strip().upper())
-        if name in confirmed:
+        if d.get("tally_party"):
             row.update(
-                party_name=confirmed[name], confidence=100, status="confirmed"
+                party_name=d["tally_party"], confidence=100, status="confirmed"
             )
         elif exact and exact not in no:
             row.update(party_name=exact, confidence=100, status="exact")

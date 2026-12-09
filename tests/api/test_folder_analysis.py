@@ -8,7 +8,7 @@ SALES_ROW = {
 }
 RATE_DIFF_ROW = {"party_name": "Ply Planet", "amount": 40.0}
 FOLDER_ROW = {
-    "retailer": "Ply Planet",
+    "dealer_id": 7,
     "catalog_name": "Iris 1",
     "stock_group": "GLOIRIO IRIS 1",
     "folders": 2,
@@ -16,7 +16,10 @@ FOLDER_ROW = {
     "first_sent": date(2026, 4, 2),
     "last_sent": date(2026, 9, 9),
 }
-RETAILER_ROW = {"retailer": "Ply Planet", "location": "Indore", "records": 3}
+DEALER_ROW = {
+    "id": 7, "ref_id": "D0007", "name": "Ply Planet", "location": "Indore",
+    "tally_party": None, "rejected_parties": [], "records": 3,
+}
 
 
 def _sql_of(call):
@@ -41,16 +44,17 @@ async def test_report_shape_and_net_sales(client, mock_conn):
             "AS returns": [SALES_ROW],
             "parent = 'Sales Accounts'": [RATE_DIFF_ROW],
             "AS boxes": [FOLDER_ROW],
-            "COUNT(*) AS records": [RETAILER_ROW],
-            "SELECT DISTINCT v.party_name": [{"party_name": "Ply Planet"}],
-            "folder_party_matches": [],
+            "FROM public.dealers d": [DEALER_ROW],
+            "Sundry Debtors": [{"name": "Ply Planet"}],
         },
     )
     data = (await client.get("/api/folder-analysis")).json()
     assert data["sales"] == [{**SALES_ROW, "net_sales": 850.0}]
     assert data["rate_diffs"] == [RATE_DIFF_ROW]
     assert data["folders"][0]["first_sent"] == "2026-04-02"
+    assert data["parties"] == ["Ply Planet"]
     assert data["matches"] == [{
+        "dealer_id": 7, "ref_id": "D0007",
         "retailer": "Ply Planet", "location": "Indore", "records": 3,
         "party_name": "Ply Planet", "confidence": 100, "status": "exact",
         "rejected": [],
@@ -82,57 +86,76 @@ async def test_date_range_filters_sales_but_not_folders(client, mock_conn):
     assert "status <> 'queued'" in folders.args[0]
 
 
-async def test_no_folder_records_skips_matching(client, mock_conn):
+async def test_folders_are_grouped_by_dealer(client, mock_conn):
     await client.get("/api/folder-analysis")
-    sqls = [_sql_of(c) for c in mock_conn.fetch.call_args_list]
-    assert not any("folder_party_matches" in s for s in sqls)
+    folders = next(
+        _sql_of(c) for c in mock_conn.fetch.call_args_list
+        if "AS boxes" in c.args[0]
+    )
+    assert "SELECT r.dealer_id" in folders
+    assert "r.dealer_id IS NOT NULL" in folders
 
 
-async def test_confirm_match_replaces_earlier_confirmation(client, mock_conn):
+async def test_link_dealer(client, mock_conn):
     mock_conn.fetchval.return_value = True
     response = await client.put(
-        "/api/folder-analysis/matches",
-        json={"retailer": " Ply Planet ", "party_name": "PLY PLANET INDORE"},
+        "/api/folder-analysis/dealers/7/link",
+        json={"party_name": " PLY PLANET INDORE "},
     )
     assert response.status_code == 204
-    delete, insert = mock_conn.execute.call_args_list
-    assert "DELETE FROM public.folder_party_matches" in delete.args[0]
-    assert delete.args[1:] == ("Ply Planet", "PLY PLANET INDORE")
-    assert "'confirmed'" in insert.args[0]
-    assert insert.args[1:3] == ("Ply Planet", "PLY PLANET INDORE")
+    call = mock_conn.execute.call_args
+    assert "SET tally_party = $2" in call.args[0]
+    assert "array_remove(rejected_parties, $2)" in call.args[0]
+    assert call.args[1:3] == (7, "PLY PLANET INDORE")
 
 
-async def test_confirm_unknown_party_is_422(client, mock_conn):
-    mock_conn.fetchval.return_value = False
+async def test_link_to_unknown_ledger_is_422(client, mock_conn):
+    # The dealer exists; the ledger doesn't.
+    mock_conn.fetchval.side_effect = [True, False]
     response = await client.put(
-        "/api/folder-analysis/matches",
-        json={"retailer": "Ply Planet", "party_name": "Nobody"},
+        "/api/folder-analysis/dealers/7/link", json={"party_name": "Nobody"}
     )
     assert response.status_code == 422
     mock_conn.execute.assert_not_called()
 
 
-async def test_reject_match(client, mock_conn):
+async def test_unknown_dealer_is_404(client, mock_conn):
+    mock_conn.fetchval.return_value = False
+    for method, path, body in [
+        ("PUT", "/api/folder-analysis/dealers/99/link", {"party_name": "X"}),
+        ("POST", "/api/folder-analysis/dealers/99/reject", {"party_name": "X"}),
+        ("DELETE", "/api/folder-analysis/dealers/99/link", None),
+    ]:
+        response = await client.request(method, path, json=body)
+        assert response.status_code == 404
+    mock_conn.execute.assert_not_called()
+
+
+async def test_reject_party_unlinks_and_remembers(client, mock_conn):
+    mock_conn.fetchval.return_value = True
     response = await client.post(
-        "/api/folder-analysis/matches/reject",
-        json={"retailer": "Ply Planet", "party_name": "PLY PLANET INDORE"},
+        "/api/folder-analysis/dealers/7/reject",
+        json={"party_name": "PLY PLANET INDORE"},
     )
     assert response.status_code == 204
-    sql = mock_conn.execute.call_args.args[0]
-    assert "'rejected'" in sql and "ON CONFLICT" in sql
+    call = mock_conn.execute.call_args
+    assert "array_append(rejected_parties, $2)" in call.args[0]
+    assert "tally_party = NULLIF(tally_party, $2)" in call.args[0]
+    assert call.args[1:] == (7, "PLY PLANET INDORE")
 
 
-async def test_blank_names_are_422(client):
+async def test_blank_party_is_422(client, mock_conn):
+    mock_conn.fetchval.return_value = True
     response = await client.post(
-        "/api/folder-analysis/matches/reject",
-        json={"retailer": "  ", "party_name": "X"},
+        "/api/folder-analysis/dealers/7/reject", json={"party_name": "  "}
     )
     assert response.status_code == 422
 
 
-async def test_reset_matches(client, mock_conn):
-    response = await client.delete(
-        "/api/folder-analysis/matches", params={"retailer": "Ply Planet"}
-    )
+async def test_reset_dealer(client, mock_conn):
+    mock_conn.fetchval.return_value = True
+    response = await client.delete("/api/folder-analysis/dealers/7/link")
     assert response.status_code == 204
-    assert mock_conn.execute.call_args.args[1] == "Ply Planet"
+    call = mock_conn.execute.call_args
+    assert "tally_party = NULL, rejected_parties = '{}'" in call.args[0]
+    assert call.args[1] == 7

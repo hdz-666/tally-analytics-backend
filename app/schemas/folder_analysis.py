@@ -27,8 +27,8 @@ class RateDiffSchema(BaseModel):
 
 
 class FolderSendsSchema(BaseModel):
-    """Everything sent (all time) under one retailer name and catalog."""
-    retailer: str
+    """Everything sent (all time) to one dealer from one catalog."""
+    dealer_id: int
     catalog_name: str
     stock_group: str | None = None
     folders: int
@@ -37,14 +37,16 @@ class FolderSendsSchema(BaseModel):
     last_sent: date
 
 
-class RetailerMatchSchema(BaseModel):
-    """How one folder-record retailer name links to a Tally party.
+class DealerMatchSchema(BaseModel):
+    """How one dealer links to a Tally ledger.
 
-    exact     — same name as a Tally party; linked automatically
-    confirmed — an admin confirmed party_name
+    confirmed — an admin linked it to party_name
+    exact     — same name as a Tally ledger; linked automatically
     suggested — best fuzzy match, waiting for an admin (not linked yet)
     unmatched — nothing close enough
     """
+    dealer_id: int
+    ref_id: str
     retailer: str
     location: str | None = None
     party_name: str | None = None
@@ -58,14 +60,15 @@ class FolderAnalysisSchema(BaseModel):
     sales: list[PartyGroupSalesSchema]
     rate_diffs: list[RateDiffSchema]
     folders: list[FolderSendsSchema]
-    matches: list[RetailerMatchSchema]
+    matches: list[DealerMatchSchema]
+    # Tally ledgers a dealer can be linked to.
+    parties: list[str]
 
 
-class MatchDecisionIn(BaseModel):
-    retailer: str = Field(min_length=1, max_length=300)
+class PartyIn(BaseModel):
     party_name: str = Field(min_length=1, max_length=300)
 
-    @field_validator("retailer", "party_name")
+    @field_validator("party_name")
     @classmethod
     def strip(cls, v: str) -> str:
         v = v.strip()

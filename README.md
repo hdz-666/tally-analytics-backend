@@ -75,7 +75,7 @@ Run [`sql/setup.sql`](sql/setup.sql) in the Supabase SQL editor. It creates ever
 4. Ledger analytics and P&L views (Company B, `tallypnl`; COGS from `tallydb`)
    4B. Gross profit settings — cost prices and freight/direct-cost rates (adds tables only; safe to run on its own)
 5. Folder order book: `catalogs` and `catalog_records` (the distribution log)
-   5B. Folder Sales Analysis — `folder_party_matches`, the confirmed/rejected links between folder retailer names and Tally parties (adds a table only; safe to run on its own)
+   5B. Dealers — `dealers` (each folder recipient by name + town, with a ref ID like D0042 and an optional link to a Tally ledger) and `catalog_records.dealer_id`; backfills dealers from existing records (safe to run on its own)
 6. Access control: `user_roles` / `user_categories` tables, and REVOKEs that close the Supabase Data API
 
 Part 7 at the end of the file lists the `REFRESH` statements to run after every data sync.

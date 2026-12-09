@@ -6,31 +6,17 @@ from starlette.concurrency import run_in_threadpool
 
 from app.core.auth import Principal, get_principal
 from app.core.database import get_conn
+from app.repositories import dealers_repo
 from app.repositories import folder_analysis_repo as repo
-from app.schemas.folder_analysis import (
-    FolderAnalysisSchema,
-    MatchDecisionIn,
-    RetailerMatchSchema,
-)
+from app.schemas.folder_analysis import FolderAnalysisSchema, PartyIn
 from app.services.name_match import resolve_matches
 
 # Admin only (main.py). Sales follow the date range; folders sent are
 # all-time. Stock-group columns are rolled up by the page, so the category
 # filter needs no round trip.
 router = APIRouter()
-
-
-async def _matches(c: asyncpg.Connection) -> list[RetailerMatchSchema]:
-    retailers = await repo.get_retailers(c)
-    if not retailers:
-        return []
-    parties = await repo.get_sales_parties(c)
-    decisions = await repo.get_decisions(c)
-    # Fuzzy matching is CPU work; keep it off the event loop.
-    rows = await run_in_threadpool(
-        resolve_matches, retailers, parties, decisions
-    )
-    return [RetailerMatchSchema(**r) for r in rows]
+_LINK = "/dealers/{dealer_id}/link"
+_NO_CONTENT = status.HTTP_204_NO_CONTENT
 
 
 @router.get("", response_model=FolderAnalysisSchema)
@@ -40,50 +26,62 @@ async def folder_analysis(
     conn: asyncpg.Connection = Depends(get_conn),
 ):
     async with conn as c:
+        dealers = await dealers_repo.get_dealers(c)
+        parties = await repo.get_parties(c)
+        # Fuzzy matching is CPU work; keep it off the event loop.
+        matches = (
+            await run_in_threadpool(resolve_matches, dealers, parties)
+            if dealers else []
+        )
         return FolderAnalysisSchema(
             sales=await repo.get_party_group_sales(c, from_date, to_date),
             rate_diffs=await repo.get_rate_diffs(c, from_date, to_date),
             folders=await repo.get_folder_sends(c),
-            matches=await _matches(c),
+            matches=matches,
+            parties=parties,
         )
 
 
-@router.put("/matches", status_code=status.HTTP_204_NO_CONTENT)
-async def confirm_match(
-    body: MatchDecisionIn,
+async def _dealer(c: asyncpg.Connection, dealer_id: int) -> None:
+    if not await dealers_repo.exists(c, dealer_id):
+        raise HTTPException(404, "Dealer not found")
+
+
+@router.put(_LINK, status_code=_NO_CONTENT)
+async def link_dealer(
+    dealer_id: int,
+    body: PartyIn,
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
-    """This retailer is this Tally party."""
+    """This dealer is this Tally ledger."""
     async with conn as c:
-        if not await repo.is_sales_party(c, body.party_name):
+        await _dealer(c, dealer_id)
+        if not await repo.is_party(c, body.party_name):
             raise HTTPException(
-                422,
-                f"{body.party_name!r} is not a Tally party with sales",
+                422, f"{body.party_name!r} is not a Tally customer ledger"
             )
-        await repo.confirm_match(
-            c, body.retailer, body.party_name, principal.id
-        )
+        await dealers_repo.link(c, dealer_id, body.party_name, principal.id)
 
 
-@router.post("/matches/reject", status_code=status.HTTP_204_NO_CONTENT)
-async def reject_match(
-    body: MatchDecisionIn,
-    conn: asyncpg.Connection = Depends(get_conn),
-    principal: Principal = Depends(get_principal),
-):
-    """This retailer is not this Tally party; don't suggest it again."""
-    async with conn as c:
-        await repo.reject_match(
-            c, body.retailer, body.party_name, principal.id
-        )
-
-
-@router.delete("/matches", status_code=status.HTTP_204_NO_CONTENT)
-async def reset_matches(
-    retailer: str = Query(..., min_length=1),
+@router.post("/dealers/{dealer_id}/reject", status_code=_NO_CONTENT)
+async def reject_party(
+    dealer_id: int,
+    body: PartyIn,
     conn: asyncpg.Connection = Depends(get_conn),
 ):
-    """Undo every confirmation and rejection for this retailer."""
+    """This dealer is not this Tally ledger; don't suggest it again."""
     async with conn as c:
-        await repo.reset_matches(c, retailer.strip())
+        await _dealer(c, dealer_id)
+        await dealers_repo.reject(c, dealer_id, body.party_name)
+
+
+@router.delete(_LINK, status_code=_NO_CONTENT)
+async def reset_dealer(
+    dealer_id: int,
+    conn: asyncpg.Connection = Depends(get_conn),
+):
+    """Undo the link and every rejection for this dealer."""
+    async with conn as c:
+        await _dealer(c, dealer_id)
+        await dealers_repo.reset(c, dealer_id)
