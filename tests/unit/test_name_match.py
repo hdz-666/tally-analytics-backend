@@ -4,6 +4,7 @@ from app.services.name_match import (
     normalize,
     resolve_matches,
     score,
+    top_matches,
 )
 
 PARTIES = [
@@ -47,11 +48,16 @@ def test_best_match_skips_rejected_parties():
     assert second is None or second.party_name != "DREAM PLYWOOD KATNI"
 
 
-def _resolve(retailers, decisions=()):
+def _resolve(retailers, links=None, rejected=None):
+    """retailers: (name, location) pairs; links / rejected: by name."""
+    links, rejected = links or {}, rejected or {}
     rows = [
-        {"retailer": r, "location": loc, "records": 1} for r, loc in retailers
+        {"id": i, "ref_id": f"D{i:04d}", "name": r, "location": loc,
+         "records": 1, "tally_party": links.get(r),
+         "rejected_parties": rejected.get(r, [])}
+        for i, (r, loc) in enumerate(retailers, 1)
     ]
-    return {m["retailer"]: m for m in resolve_matches(rows, PARTIES, list(decisions))}
+    return {m["retailer"]: m for m in resolve_matches(rows, PARTIES)}
 
 
 def test_exact_names_link_automatically():
@@ -59,6 +65,7 @@ def test_exact_names_link_automatically():
     assert (m["status"], m["party_name"], m["confidence"]) == (
         "exact", "Ply Planet", 100
     )
+    assert (m["dealer_id"], m["ref_id"]) == (1, "D0001")
 
 
 def test_close_names_are_only_suggested():
@@ -77,21 +84,18 @@ def test_unknown_names_are_unmatched():
 def test_confirmation_wins_over_any_suggestion():
     m = _resolve(
         [("Mukesh Hardware", "Indore")],
-        [{"retailer": "Mukesh Hardware", "party_name": "DREAM DECOR BHOPAL",
-          "status": "confirmed"}],
+        links={"Mukesh Hardware": "DREAM DECOR BHOPAL"},
     )["Mukesh Hardware"]
     assert (m["status"], m["party_name"]) == ("confirmed", "DREAM DECOR BHOPAL")
 
 
 def test_rejection_stops_suggestion_and_exact_link():
-    decisions = [
-        {"retailer": "Mukesh Hardware", "party_name": "MUKESH HARDWARE INDORE",
-         "status": "rejected"},
-        {"retailer": "Ply Planet", "party_name": "Ply Planet",
-         "status": "rejected"},
-    ]
+    rejected = {
+        "Mukesh Hardware": ["MUKESH HARDWARE INDORE"],
+        "Ply Planet": ["Ply Planet"],
+    }
     out = _resolve([("Mukesh Hardware", "Indore"), ("Ply Planet", None)],
-                   decisions)
+                   rejected=rejected)
     assert out["Mukesh Hardware"]["party_name"] != "MUKESH HARDWARE INDORE"
     assert out["Mukesh Hardware"]["rejected"] == ["MUKESH HARDWARE INDORE"]
     assert out["Ply Planet"]["status"] != "exact"
@@ -118,3 +122,26 @@ def test_typos_still_match():
     m = best_match("Vadwani Traders", "Narsinghpur", PARTIES)
     assert m.party_name == "VADHWANI TRADERS-NARSINGHPUR"
     assert m.confidence >= 90
+
+
+def test_initials_are_joined():
+    assert normalize("M.P. Ply and Veener") == normalize("MP PLY AND VEENER")
+    assert normalize("M P PLYWOOD") == "MP PLY"
+
+
+def test_spelling_variants_read_the_same():
+    assert normalize("Dheeraj Plywood & Veener") == normalize("DHEERAJ PLY VENEER")
+
+
+def test_misspelt_first_letter_still_finds_the_party():
+    # The quick word-start filter misses W/V; the full scan catches it.
+    m = best_match("Wadhwani Traders", "Narsinghpur", PARTIES)
+    assert m.party_name == "VADHWANI TRADERS-NARSINGHPUR"
+
+
+def test_main_ledger_comes_before_its_hardware_twin():
+    parties = ["KAUSHALYA PLYWOOD SHUJALPUR (H/W)", "KAUSHALYA PLYWOOD SHUJALPUR"]
+    top = top_matches("Kaushalya Plywood", "Shujalpur", parties)
+    assert [c.party_name for c in top] == [
+        "KAUSHALYA PLYWOOD SHUJALPUR", "KAUSHALYA PLYWOOD SHUJALPUR (H/W)"
+    ]

@@ -1,5 +1,6 @@
 import asyncpg
 
+from app.repositories import dealers_repo
 from app.schemas.order_book import (
     CatalogIn,
     CatalogSchema,
@@ -236,12 +237,17 @@ async def save_record(
             _out(record.status, record.qty, record.returned_qty),
         )
 
+        # Every record belongs to a dealer (name + town), created on first
+        # use; the dealer is what gets linked to a Tally ledger.
+        dealer_id = await dealers_repo.ensure_dealer(
+            conn, record.retailer, record.location
+        )
         values = (
             record.sent_on, record.ordered_on, record.catalog_id,
             record.retailer.strip(),
             record.location, record.type, record.qty, record.returned_qty,
             record.status, record.presence, record.presence_checked_on,
-            record.notes,
+            record.notes, dealer_id,
         )
         if record_id is None:
             record_id = await conn.fetchval(
@@ -249,9 +255,9 @@ async def save_record(
                 INSERT INTO public.catalog_records
                     (sent_on, ordered_on, catalog_id, retailer, location,
                      type, qty, returned_qty, status, presence,
-                     presence_checked_on, notes, created_by)
+                     presence_checked_on, notes, dealer_id, created_by)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
-                        $13::uuid)
+                        $13, $14::uuid)
                 RETURNING id
                 """,
                 *values,
@@ -265,7 +271,7 @@ async def save_record(
                     retailer = $5, location = $6, type = $7, qty = $8,
                     returned_qty = $9, status = $10, presence = $11,
                     presence_checked_on = $12, notes = $13,
-                    updated_at = now()
+                    dealer_id = $14, updated_at = now()
                 WHERE id = $1
                 """,
                 record_id,

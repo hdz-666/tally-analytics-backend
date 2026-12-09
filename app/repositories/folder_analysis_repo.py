@@ -103,11 +103,11 @@ async def get_rate_diffs(
 
 
 async def get_folder_sends(conn: asyncpg.Connection) -> list[FolderSendsSchema]:
-    """All-time folders and boxes sent, per retailer name and catalog.
+    """All-time folders and boxes sent, per dealer and catalog.
     Orders still in the dispatch queue haven't been sent, so they're left out."""
     rows = await conn.fetch(
         """
-        SELECT TRIM(r.retailer) AS retailer,
+        SELECT r.dealer_id,
                c.name           AS catalog_name,
                c.stock_group,
                COALESCE(SUM(r.qty) FILTER (WHERE r.type = 'folder'), 0) AS folders,
@@ -116,113 +116,45 @@ async def get_folder_sends(conn: asyncpg.Connection) -> list[FolderSendsSchema]:
                MAX(r.sent_on)   AS last_sent
         FROM public.catalog_records r
         JOIN public.catalogs c ON c.id = r.catalog_id
-        WHERE r.status <> 'queued'
+        WHERE r.status <> 'queued' AND r.dealer_id IS NOT NULL
         GROUP BY 1, 2, 3
         """
     )
     return [FolderSendsSchema(**dict(r)) for r in rows]
 
 
-async def get_retailers(conn: asyncpg.Connection) -> list[dict]:
-    """Each retailer name on a sent folder record, with a location and how
-    many records use it — the input to name matching."""
+# Customer ledgers: every party with a sales voucher, plus Sundry Debtors
+# ledgers with none yet — a dealer can be linked as soon as the ledger exists.
+_PARTIES = """
+    SELECT v.party_name AS name
+    FROM tallydb.trn_voucher v
+    WHERE v.voucher_type IN (
+            SELECT name FROM tallydb.mst_vouchertype WHERE parent = 'Sales'
+          )
+    UNION
+    SELECT l.name
+    FROM tallydb.mst_ledger l
+    JOIN tallydb.mst_group g ON g.name = l.parent
+    WHERE g.primary_group = 'Sundry Debtors'
+"""
+
+
+async def get_parties(conn: asyncpg.Connection) -> list[str]:
+    """Tally ledgers a dealer can be linked to (cash excluded)."""
     rows = await conn.fetch(
-        """
-        SELECT TRIM(retailer)  AS retailer,
-               MAX(location)   AS location,
-               COUNT(*)        AS records
-        FROM public.catalog_records
-        WHERE status <> 'queued'
-        GROUP BY 1
+        f"""
+        SELECT name FROM ({_PARTIES}) p
+        WHERE UPPER(TRIM(COALESCE(name, ''))) NOT IN ('', 'CASH')
         ORDER BY 1
         """
     )
-    return [dict(r) for r in rows]
+    return [r["name"] for r in rows]
 
 
-async def get_sales_parties(conn: asyncpg.Connection) -> list[str]:
-    """Every party with a sales voucher, all time — what retailers can match."""
-    rows = await conn.fetch(
-        """
-        SELECT DISTINCT v.party_name
-        FROM tallydb.trn_voucher v
-        WHERE v.voucher_type IN (
-                SELECT name FROM tallydb.mst_vouchertype WHERE parent = 'Sales'
-              )
-          AND UPPER(TRIM(COALESCE(v.party_name, ''))) NOT IN ('', 'CASH')
-        ORDER BY 1
-        """
-    )
-    return [r["party_name"] for r in rows]
-
-
-async def get_decisions(conn: asyncpg.Connection) -> list[dict]:
-    rows = await conn.fetch(
-        "SELECT retailer, party_name, status FROM public.folder_party_matches"
-    )
-    return [dict(r) for r in rows]
-
-
-async def is_sales_party(conn: asyncpg.Connection, party: str) -> bool:
+async def is_party(conn: asyncpg.Connection, party: str) -> bool:
     return bool(
         await conn.fetchval(
-            """
-            SELECT EXISTS (
-                SELECT 1 FROM tallydb.trn_voucher v
-                WHERE v.party_name = $1
-                  AND v.voucher_type IN (
-                      SELECT name FROM tallydb.mst_vouchertype WHERE parent = 'Sales'
-                  )
-            )
-            """,
+            f"SELECT EXISTS (SELECT 1 FROM ({_PARTIES}) p WHERE name = $1)",
             party,
         )
-    )
-
-
-async def confirm_match(
-    conn: asyncpg.Connection, retailer: str, party: str, user_id: str | None
-) -> None:
-    """Link the retailer to this party, replacing any earlier confirmation
-    and clearing a rejection of the same party."""
-    async with conn.transaction():
-        await conn.execute(
-            """
-            DELETE FROM public.folder_party_matches
-            WHERE retailer = $1 AND (status = 'confirmed' OR party_name = $2)
-            """,
-            retailer, party,
-        )
-        await conn.execute(
-            """
-            INSERT INTO public.folder_party_matches
-                (retailer, party_name, status, decided_by)
-            VALUES ($1, $2, 'confirmed', $3::uuid)
-            """,
-            retailer, party, user_id,
-        )
-
-
-async def reject_match(
-    conn: asyncpg.Connection, retailer: str, party: str, user_id: str | None
-) -> None:
-    """Record that the retailer is not this party."""
-    await conn.execute(
-        """
-        INSERT INTO public.folder_party_matches
-            (retailer, party_name, status, decided_by)
-        VALUES ($1, $2, 'rejected', $3::uuid)
-        ON CONFLICT (retailer, party_name) DO UPDATE
-            SET status = 'rejected',
-                decided_by = EXCLUDED.decided_by,
-                decided_at = now()
-        """,
-        retailer, party, user_id,
-    )
-
-
-async def reset_matches(conn: asyncpg.Connection, retailer: str) -> None:
-    """Forget every decision about this retailer."""
-    await conn.execute(
-        "DELETE FROM public.folder_party_matches WHERE retailer = $1", retailer
     )

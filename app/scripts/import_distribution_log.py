@@ -8,10 +8,13 @@ stock is not touched; imported catalogs start with stock untracked, and you
 set real counts from Modify Catalog.
 
 Expected columns (header row found automatically, case-insensitive):
-    Date Sent, Category Name, Retailer Name, Location, Folders, Boxes,
-    Type, Qty, Returned, Status
+    Date Sent, Category Name, Retailer Name, Location, Folder Sent,
+    Box Sent, Type, Qty, Returned, Status, Tally Party
 Only Date Sent, Category Name and Retailer Name are required. A row with
-both folders and boxes becomes two records (one folder, one box).
+both folders and boxes becomes two records (one folder, one box). A row
+whose status is "Not dispatched" goes to the dispatch queue, with the date
+as the order date. Each retailer + location becomes a dealer; a Tally Party
+value links a dealer that isn't linked yet to that Tally ledger.
 
 Run from the backend root:
     .venv/Scripts/python.exe -m app.scripts.import_distribution_log PATH
@@ -29,18 +32,20 @@ import asyncpg
 import pandas as pd
 
 from app.core.config import settings
+from app.repositories import dealers_repo
 
 COLUMNS = {
     "sent_on": ("date sent", "date"),
     "catalog": ("category name", "catalog", "catalogue", "category"),
     "retailer": ("retailer name", "retailer", "dealer", "dealer name"),
     "location": ("location", "city"),
-    "folders": ("folders", "folder"),
-    "boxes": ("boxes", "box"),
+    "folders": ("folders", "folder", "folder sent", "folders sent"),
+    "boxes": ("boxes", "box", "box sent", "boxes sent"),
     "type": ("type",),
     "qty": ("qty", "quantity"),
     "returned": ("returned",),
     "status": ("status",),
+    "tally_party": ("tally party", "tally name", "tally ledger"),
 }
 REQUIRED = ("sent_on", "catalog", "retailer")
 
@@ -52,6 +57,8 @@ STATUS_MAP = {
     "in transit": "sent",
     "pending": "sent",
     "returned": "returned",
+    "not dispatched": "queued",
+    "queued": "queued",
 }
 BLANKS = {"", "-", "—", "–", "nan", "none", "na", "n/a"}
 
@@ -59,7 +66,7 @@ BLANKS = {"", "-", "—", "–", "nan", "none", "na", "n/a"}
 @dataclass
 class ParsedRecord:
     row: int  # spreadsheet row number, for messages
-    sent_on: date
+    sent_on: date | None  # None while queued
     catalog: str
     retailer: str
     location: str | None
@@ -68,6 +75,8 @@ class ParsedRecord:
     returned_qty: int
     status: str
     notes: str | None
+    ordered_on: date | None = None  # queued orders: when it was ordered
+    tally_party: str | None = None
 
 
 def _text(value) -> str:
@@ -183,10 +192,13 @@ def parse_rows(raw: pd.DataFrame) -> tuple[list[ParsedRecord], list[str]]:
                 notes.append(f"Returned in sheet: {returned_raw}")
                 returned = 0
 
+        queued = status == "queued"
         for type_, n in parts:
             records.append(ParsedRecord(
                 row=row_no,
-                sent_on=sent_on,
+                sent_on=None if queued else sent_on,
+                ordered_on=sent_on if queued else None,
+                tally_party=_text(cell(r, "tally_party")) or None,
                 catalog=catalog,
                 retailer=retailer,
                 location=_text(cell(r, "location")) or None,
@@ -206,7 +218,7 @@ def import_keys(records: list[ParsedRecord], sheet: str) -> list[str]:
     keys = []
     for rec in records:
         base = (
-            f"{sheet}|{rec.sent_on}|{rec.catalog.upper()}|"
+            f"{sheet}|{rec.sent_on or rec.ordered_on}|{rec.catalog.upper()}|"
             f"{rec.retailer.upper()}|{rec.type}|{rec.qty}"
         )
         seen[base] += 1
@@ -238,17 +250,22 @@ async def load(
             }
             inserted = 0
             for rec, key in zip(records, keys):
+                dealer_id = await dealers_repo.ensure_dealer(
+                    conn, rec.retailer, rec.location, rec.tally_party
+                )
                 result = await conn.execute(
                     """
                     INSERT INTO public.catalog_records
-                        (sent_on, catalog_id, retailer, location, type, qty,
-                         returned_qty, status, notes, import_key)
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                        (sent_on, ordered_on, catalog_id, retailer, location,
+                         type, qty, returned_qty, status, notes, import_key,
+                         dealer_id)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                            $12)
                     ON CONFLICT (import_key) DO NOTHING
                     """,
-                    rec.sent_on, ids[rec.catalog.upper()], rec.retailer,
-                    rec.location, rec.type, rec.qty, rec.returned_qty,
-                    rec.status, rec.notes, key,
+                    rec.sent_on, rec.ordered_on, ids[rec.catalog.upper()],
+                    rec.retailer, rec.location, rec.type, rec.qty,
+                    rec.returned_qty, rec.status, rec.notes, key, dealer_id,
                 )
                 inserted += result == "INSERT 0 1"
         return len(created), inserted
@@ -275,9 +292,13 @@ def main() -> None:
     records, problems = parse_rows(raw)
     keys = import_keys(records, args.sheet)
 
+    dealers = {
+        (r.retailer.upper(), (r.location or "").upper()) for r in records
+    }
     print(f"Parsed {len(records)} records "
           f"({len({r.catalog.upper() for r in records})} catalogs, "
-          f"{len({r.retailer.upper() for r in records})} retailers)")
+          f"{len(dealers)} dealers, "
+          f"{sum(r.status == 'queued' for r in records)} queued)")
     for p in problems:
         print("  !", p)
     if args.dry_run:

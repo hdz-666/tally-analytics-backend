@@ -103,3 +103,37 @@ def test_import_keys_number_identical_rows():
     assert keys[0].endswith("|1") and keys[1].endswith("|2")
     # stable across runs
     assert keys == import_keys(records, "Distribution Log")
+
+
+def test_not_dispatched_rows_are_queued_with_an_order_date():
+    records, problems = parse_rows(sheet(
+        [1, datetime(2026, 12, 7), "TREND LINER", "CHANDNI HARDWARE",
+         "SAGAR", 1, 0, "FOLDER", 1, None, "NOT DISPATCHED"],
+    ))
+    assert problems == []
+    (rec,) = records
+    assert (rec.status, rec.sent_on, rec.ordered_on) == (
+        "queued", None, date(2026, 12, 7)
+    )
+    assert import_keys(records, "S")[0].startswith("S|2026-12-07|")
+
+
+def test_folder_sent_columns_and_tally_party():
+    header = [
+        "Date Sent", "Category Name", "Folder Sent", "Box Sent",
+        "Retailer Name", "Location", "Status", "Tally Party",
+    ]
+    raw = pd.DataFrame([
+        header,
+        [datetime(2026, 1, 5), "ZURICH", 2, 1, "PLY PLANET", "INDORE",
+         "RECEIVED", "PLY PLANET INDORE"],
+        [datetime(2026, 1, 6), "ZURICH", 1, 0, "NEW SHOP", "DEWAS",
+         "RECEIVED", None],
+    ], dtype=object)
+    records, problems = parse_rows(raw)
+    assert problems == []
+    assert [(r.type, r.qty, r.tally_party) for r in records] == [
+        ("folder", 2, "PLY PLANET INDORE"),
+        ("box", 1, "PLY PLANET INDORE"),
+        ("folder", 1, None),
+    ]

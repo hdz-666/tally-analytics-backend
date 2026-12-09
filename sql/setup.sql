@@ -18,7 +18,7 @@
 --   4. tallypnl ledger & P&L          (tallypnl; COGS from tallydb)
 --   4B. Gross profit settings         (cost prices, freight etc.; run alone)
 --   5. Folder order book              (catalogs + distribution log)
---   5B. Folder sales analysis         (retailer ↔ party links; run alone)
+--   5B. Dealers                       (dealer ref IDs ↔ Tally ledgers; run alone)
 --   6. Access control                 (app roles; lock down the Data API)
 --   7. Refresh — run after every data sync
 --
@@ -1409,28 +1409,58 @@ ALTER TABLE public.catalog_records ENABLE ROW LEVEL SECURITY;
 
 
 -- ###############################################################################
--- PART 5B — Folder sales analysis: retailer ↔ Tally party links (run alone)
+-- PART 5B — Dealers: who folders go to, loosely linked to Tally (run alone)
 -- ###############################################################################
--- Folder records name the retailer as typed text; Tally has no shared party
--- ID. The app suggests a Tally party by fuzzy name match and an admin
--- confirms or rejects it. Each decision is one row here:
---   confirmed — this retailer IS this party (at most one per retailer)
---   rejected  — this retailer is NOT this party (never suggested again)
--- Exact name matches link automatically and need no row.
+-- A dealer can be sent catalogs before they're a Tally ledger, and a ledger
+-- can exist before any catalog goes out, so the two are linked loosely:
+-- every dealer (name + town) gets a ref_id like D0042, and tally_party holds
+-- the Tally ledger it's linked to — NULL until an admin links it from the
+-- Folder Sales Analysis page. Several dealers may link to one ledger.
+-- catalog_records.dealer_id points at the dealer; the record's own retailer
+-- and location text is kept for display.
 
-CREATE TABLE IF NOT EXISTS public.folder_party_matches (
-    retailer    text        NOT NULL,
-    party_name  text        NOT NULL,
-    status      text        NOT NULL CHECK (status IN ('confirmed', 'rejected')),
-    decided_by  uuid,
-    decided_at  timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (retailer, party_name)
+CREATE TABLE IF NOT EXISTS public.dealers (
+    id               bigserial PRIMARY KEY,
+    ref_id           text GENERATED ALWAYS AS
+                         ('D' || lpad(id::text, 4, '0')) STORED UNIQUE,
+    name             text NOT NULL CHECK (btrim(name) <> ''),
+    location         text,
+    -- Tally ledger name (tallydb.mst_ledger.name); NULL = not linked yet.
+    tally_party      text,
+    -- Ledgers an admin said this dealer is NOT, so they aren't suggested.
+    rejected_parties text[] NOT NULL DEFAULT '{}',
+    linked_by        uuid REFERENCES auth.users(id) ON DELETE SET NULL,
+    linked_at        timestamptz,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    updated_at       timestamptz NOT NULL DEFAULT now()
 );
+-- One dealer per name + town (the same shop name is in several towns).
+CREATE UNIQUE INDEX IF NOT EXISTS uq_dealers_name_location
+    ON public.dealers (upper(name), upper(COALESCE(location, '')));
+CREATE INDEX IF NOT EXISTS idx_dealers_tally_party
+    ON public.dealers (tally_party);
 
-CREATE UNIQUE INDEX IF NOT EXISTS uq_folder_party_matches_confirmed
-    ON public.folder_party_matches (retailer) WHERE status = 'confirmed';
+ALTER TABLE public.catalog_records
+    ADD COLUMN IF NOT EXISTS dealer_id bigint
+    REFERENCES public.dealers(id) ON DELETE RESTRICT;
+CREATE INDEX IF NOT EXISTS idx_catalog_records_dealer
+    ON public.catalog_records (dealer_id);
 
-ALTER TABLE public.folder_party_matches ENABLE ROW LEVEL SECURITY;
+-- Backfill: a dealer for every retailer + town already on a record.
+INSERT INTO public.dealers (name, location)
+SELECT DISTINCT ON (upper(btrim(retailer)), upper(COALESCE(NULLIF(btrim(location), ''), '')))
+       btrim(retailer), NULLIF(btrim(location), '')
+FROM public.catalog_records
+WHERE dealer_id IS NULL
+ON CONFLICT DO NOTHING;
+UPDATE public.catalog_records r
+SET dealer_id = d.id
+FROM public.dealers d
+WHERE r.dealer_id IS NULL
+  AND upper(d.name) = upper(btrim(r.retailer))
+  AND upper(COALESCE(d.location, '')) = upper(COALESCE(NULLIF(btrim(r.location), ''), ''));
+
+ALTER TABLE public.dealers ENABLE ROW LEVEL SECURITY;
 
 
 -- ###############################################################################
