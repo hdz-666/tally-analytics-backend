@@ -1,3 +1,5 @@
+import math
+
 import asyncpg
 import pandas as pd
 import numpy as np
@@ -7,6 +9,14 @@ from app.core.config import settings
 from app.repositories import forecast_repo
 
 MIN_MONTHS_REQUIRED = settings.forecast_min_months
+
+
+def _whole_units(qty: float) -> float:
+    """Round up to whole units: you can't order 191.2487 hinges.
+
+    Rounded to 6 places first so float noise (4.000000001) doesn't add a unit.
+    """
+    return float(math.ceil(round(qty, 6)))
 
 
 async def run_forecast(
@@ -75,7 +85,7 @@ async def run_forecast(
         )
 
         # Reorder point: historical avg × lead time + safety stock (backward-looking)
-        reorder_point = (
+        reorder_point = _whole_units(
             avg_demand * settings.lead_time_months
             + settings.safety_stock_z * std_demand
         )
@@ -83,7 +93,7 @@ async def run_forecast(
         # Reorder qty: avg forecasted demand × lead time (forward-looking)
         # Changes with horizon — longer horizon smooths out peaks differently
         forecast_avg = sum(pt["forecast_qty"] for pt in forecast_points) / len(forecast_points)
-        reorder_qty = max(round(forecast_avg * settings.lead_time_months, 4), 1.0)
+        reorder_qty = max(_whole_units(forecast_avg * settings.lead_time_months), 1.0)
         cur_stock = current_stock.get(str(item), 0.0)
 
         last_month = data_end.to_pydatetime().date()
@@ -97,8 +107,8 @@ async def run_forecast(
                 "lower_bound": round(pt["lower_bound"], 4),
                 "upper_bound": round(pt["upper_bound"], 4),
                 "current_stock": round(cur_stock, 4),
-                "reorder_point": round(reorder_point, 4),
-                "reorder_qty": round(reorder_qty, 4),
+                "reorder_point": reorder_point,
+                "reorder_qty": reorder_qty,
                 "needs_reorder": cur_stock < reorder_point,
                 "model_used": model_used,
             })

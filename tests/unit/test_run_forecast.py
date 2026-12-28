@@ -1,3 +1,4 @@
+import math
 from datetime import date
 from unittest.mock import AsyncMock, patch
 
@@ -59,7 +60,7 @@ async def test_single_month_item_is_forecast():
     assert rec["forecast_qty"] == 8.0
     # std is undefined for one month, so the 20%-of-average fallback applies
     expected = 8.0 * settings.lead_time_months + settings.safety_stock_z * 8.0 * 0.2
-    assert rec["reorder_point"] == pytest.approx(expected, abs=1e-3)
+    assert rec["reorder_point"] == math.ceil(expected)
 
 
 async def test_months_without_sales_count_as_zero(replace_batch):
@@ -73,8 +74,8 @@ async def test_months_without_sales_count_as_zero(replace_batch):
     rec = replace_batch.call_args.args[1][0]
     assert rec["model_used"] == "trend+ema"
     # avg demand over Jan..Mar is (9 + 0 + 9) / 3 = 6, not 9; sample std of [9, 0, 9] ≈ 5.196
-    assert rec["reorder_point"] == pytest.approx(
-        6.0 * settings.lead_time_months + settings.safety_stock_z * 5.196, abs=1e-2
+    assert rec["reorder_point"] == math.ceil(
+        6.0 * settings.lead_time_months + settings.safety_stock_z * 5.196
     )
 
 
@@ -158,7 +159,19 @@ async def test_constant_demand_uses_fallback_std(replace_batch):
     await run_forecast(conn, horizon_months=1)
     rec = replace_batch.call_args.args[1][0]
     expected = 10.0 * settings.lead_time_months + settings.safety_stock_z * 10.0 * 0.2
-    assert rec["reorder_point"] == pytest.approx(expected, abs=1e-3)
+    assert rec["reorder_point"] == math.ceil(expected)
+
+
+async def test_reorder_quantities_round_up_to_whole_units(replace_batch):
+    # Demand of 10.3/month: order qty and reorder point would be fractional
+    conn = make_conn(sales_rows("Hinge", [10.3, 10.3, 10.3]))
+    await run_forecast(conn, horizon_months=2)
+    for r in replace_batch.call_args.args[1]:
+        assert r["reorder_qty"] == int(r["reorder_qty"])
+        assert r["reorder_point"] == int(r["reorder_point"])
+    rec = replace_batch.call_args.args[1][0]
+    raw = 10.3 * settings.lead_time_months + settings.safety_stock_z * 10.3 * 0.2
+    assert rec["reorder_point"] == math.ceil(raw)  # rounded up, never down
 
 
 async def test_reorder_qty_has_floor_of_one(replace_batch):
