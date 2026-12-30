@@ -15,7 +15,9 @@ def test_view_source_converts_and_keeps_only_that_unit():
     src = view_source("public.v_sales_by_area", args, "KG")
     assert args == ["x", "KG"]
     assert "s.sold_qty * u.conversion AS sold_qty" in src
-    assert "u.alternate_uom = $2" in src
+    # Units come from the view that merges item_unit_map with Tally.
+    assert "JOIN public.v_item_alt_unit u" in src
+    assert "u.alt_uom = $2" in src
     # The other columns pass through, so the outer query is unchanged.
     assert "s.pincode" in src and "s.sold_amount" in src
 
@@ -43,8 +45,8 @@ async def test_ledger_sales_in_alt_unit(client, mock_conn):
     mock_conn.fetch.return_value = []
     await client.get("/api/sales/ledgers?qty_unit=KG")
     sql, *args = mock_conn.fetch.call_args.args
-    assert "SUM(ABS(i.quantity) * si.conversion) AS sold_qty" in sql
-    assert "si.alternate_uom = $1" in sql
+    assert "SUM(ABS(i.quantity) * (SELECT u.conversion" in sql
+    assert "FROM public.v_item_alt_unit WHERE alt_uom = $1" in sql
     assert args == ["KG"]
 
 
@@ -52,7 +54,7 @@ async def test_area_sales_in_alt_unit(client, mock_conn):
     mock_conn.fetch.return_value = []
     await client.get("/api/sales/by-area?qty_unit=KG&from_date=2026-04-01")
     sql, *args = mock_conn.fetch.call_args.args
-    assert "u.alternate_uom = $2" in sql
+    assert "u.alt_uom = $2" in sql
     assert args[-1] == "KG"
 
 
@@ -60,7 +62,7 @@ async def test_purchases_in_alt_unit(client, mock_conn):
     mock_conn.fetch.return_value = []
     await client.get("/api/purchases/items?qty_unit=KG")
     sql, *args = mock_conn.fetch.call_args.args
-    assert "SUM(i.quantity * si.conversion) AS purchased_qty" in sql
+    assert "SUM(i.quantity * (SELECT u.conversion" in sql
     assert args == ["KG"]
 
 

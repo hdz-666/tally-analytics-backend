@@ -14,6 +14,7 @@
 -- Parts (in dependency order)
 --   1. tallypnl raw tables            (then sync Company B with tally-database-loader)
 --   2. public stock / sales views     (tallydb)
+--   2B. Alternate units               (KG etc. for items Tally has none for; run alone)
 --   3. public area-wise sales         (tallydb + party_area)
 --   4. tallypnl ledger & P&L          (tallypnl; COGS from tallydb)
 --   4B. Gross profit settings         (cost prices, freight etc.; run alone)
@@ -609,6 +610,56 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_v_sales_by_party_uk
     ON public.v_sales_by_party (month, party_name, item);
 CREATE INDEX IF NOT EXISTS idx_v_sales_by_party_party
     ON public.v_sales_by_party (party_name, month);
+
+
+-- ###############################################################################
+-- PART 2B — Alternate units for items Tally has none for (run alone)
+-- ###############################################################################
+-- The quantity switch on the sales and purchase pages can show KG, Mtr…
+-- instead of Pcs. Tally keeps that unit on the item (alternate_uom, with
+-- conversion = alternate units per Pcs), but older items were set up without
+-- one — e.g. "HINDBOND 5KG" before it became "HIND BOND 7 STAR (5KG)". A row
+-- here gives such an item its unit, so its old sales count too. It also wins
+-- over Tally's own value, to correct a wrong conversion.
+--
+-- Add or change rows any time; no refresh needed.
+
+CREATE TABLE IF NOT EXISTS public.item_unit_map (
+    item        varchar(1024) PRIMARY KEY,   -- exact Tally stock item name
+    alt_uom     varchar(32)   NOT NULL,      -- e.g. 'KG'
+    conversion  numeric(15,4) NOT NULL CHECK (conversion > 0),  -- per 1 Pcs
+    note        text
+);
+
+-- The old Hind Bond packs: same products as the 7 STAR items, sold before
+-- July 2026 without an alternate unit.
+INSERT INTO public.item_unit_map (item, alt_uom, conversion, note) VALUES
+    ('HINDBOND 400GM',          'KG',  0.4, 'now HIND BOND 7 STAR (400GM)'),
+    ('HINDBOND 800GM',          'KG',  0.8, 'now HIND BOND 7 STAR (800GM)'),
+    ('HINDBOND 800GM 45 PAUCH', 'KG',  0.8, 'now HINDBOND 7 STAR 800GM 45 POUCH'),
+    ('HINDBOND 2KG',            'KG',  2,   'now HIND BOND 7 STAR (2KG)'),
+    ('HINDBOND 5KG',            'KG',  5,   'now HIND BOND 7 STAR (5KG)'),
+    ('HINDBOND 10KG',           'KG', 10,   'now HIND BOND 7 STAR (10KG)'),
+    ('HINDBOND 20 KG',          'KG', 20,   'now HIND BOND 7 STAR (20KG)'),
+    ('HINDBOND 30KG',           'KG', 30,   'now HIND BOND 7 STAR (30KG)'),
+    ('HINDBOND 50KG',           'KG', 50,   'now HIND BOND 7 STAR (50KG)')
+ON CONFLICT (item) DO NOTHING;
+
+ALTER TABLE public.item_unit_map ENABLE ROW LEVEL SECURITY;
+
+-- Each item's alternate unit: this table's row, else Tally's. Plain view, so
+-- it's always current.
+CREATE OR REPLACE VIEW public.v_item_alt_unit AS
+SELECT si.name                                          AS item,
+       COALESCE(m.alt_uom, NULLIF(si.alternate_uom, '')) AS alt_uom,
+       COALESCE(m.conversion, NULLIF(si.conversion, 0))  AS conversion,
+       si.parent                                        AS stock_group
+FROM tallydb.mst_stock_item si
+LEFT JOIN public.item_unit_map m ON m.item = si.name
+WHERE COALESCE(m.alt_uom, NULLIF(si.alternate_uom, '')) IS NOT NULL
+  AND COALESCE(m.conversion, NULLIF(si.conversion, 0)) > 0;
+
+REVOKE ALL ON public.item_unit_map, public.v_item_alt_unit FROM anon, authenticated;
 
 
 -- ###############################################################################
