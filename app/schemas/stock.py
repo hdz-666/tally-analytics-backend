@@ -20,3 +20,9 @@ class StockSummarySchema(BaseModel):
     total_value: float
     low_stock_count: int
     out_of_stock_count: int
+
+
+class AltUnitSchema(BaseModel):
+    """An alternate unit in use and how many items have it."""
+    uom: str
+    items: int

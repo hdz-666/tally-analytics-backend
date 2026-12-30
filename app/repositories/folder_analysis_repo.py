@@ -6,6 +6,7 @@ from datetime import date
 
 import asyncpg
 
+from app.repositories.qty_units import line_unit
 from app.schemas.folder_analysis import (
     CASH_PARTY,
     FolderSendsSchema,
@@ -17,6 +18,10 @@ from app.schemas.folder_analysis import (
 _PARTY = f"""
     CASE WHEN UPPER(TRIM(COALESCE(v.party_name, ''))) IN ('', 'CASH')
          THEN '{CASH_PARTY}' ELSE v.party_name END"""
+
+
+def _sum(expr: str, where: str) -> str:
+    return f"COALESCE(SUM({expr}) FILTER (WHERE {where}), 0)"
 
 
 def _date_filters(args: list, from_date: date | None, to_date: date | None) -> str:
@@ -34,6 +39,7 @@ async def get_party_group_sales(
     conn: asyncpg.Connection,
     from_date: date | None = None,
     to_date: date | None = None,
+    qty_unit: str | None = None,
 ) -> list[PartyGroupSalesSchema]:
     """Sales minus credit notes, per party and the item's stock group.
 
@@ -41,23 +47,28 @@ async def get_party_group_sales(
     and credit-note (return) lines the other way round: positive quantity,
     negative amount. ABS() on both and a subtraction gives net sales.
     Amounts are the pre-tax taxable value, like every other sales page.
+    Quantities net the same way, in the main unit or the given qty_unit.
     """
     args: list = []
     filters = _date_filters(args, from_date, to_date)
+    unit_filter, factor = line_unit(args, qty_unit)
+    is_sale = "vt.parent = 'Sales' AND i.quantity < 0"
+    is_return = "vt.parent = 'Credit Note'"
+    amount, qty = "ABS(i.amount)", f"ABS(i.quantity){factor}"
     rows = await conn.fetch(
         f"""
         SELECT {_PARTY}                AS party_name,
                NULLIF(si.parent, '')   AS stock_group,
-               COALESCE(SUM(ABS(i.amount)) FILTER (
-                   WHERE vt.parent = 'Sales' AND i.quantity < 0), 0) AS sales,
-               COALESCE(SUM(ABS(i.amount)) FILTER (
-                   WHERE vt.parent = 'Credit Note'), 0)             AS returns
+               {_sum(amount, is_sale)}    AS sales,
+               {_sum(amount, is_return)}  AS returns,
+               {_sum(qty, is_sale)}       AS sales_qty,
+               {_sum(qty, is_return)}     AS returns_qty
         FROM tallydb.trn_voucher v
         JOIN tallydb.mst_vouchertype vt
           ON vt.name = v.voucher_type AND vt.parent IN ('Sales', 'Credit Note')
         JOIN tallydb.trn_inventory i        ON i.guid = v.guid
         LEFT JOIN tallydb.mst_stock_item si ON si.name = i.item
-        WHERE TRUE{filters}
+        WHERE TRUE{filters}{unit_filter}
         GROUP BY 1, 2
         """,
         *args,
@@ -69,6 +80,7 @@ async def get_party_group_sales(
             sales=r["sales"],
             returns=r["returns"],
             net_sales=r["sales"] - r["returns"],
+            net_qty=r["sales_qty"] - r["returns_qty"],
         )
         for r in rows
     ]

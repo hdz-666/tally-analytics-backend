@@ -17,6 +17,8 @@ class PartyGroupSalesSchema(BaseModel):
     sales: float
     returns: float
     net_sales: float
+    # Net quantity (sold − returned): main unit, or the requested qty_unit.
+    net_qty: float = 0
 
 
 class RateDiffSchema(BaseModel):

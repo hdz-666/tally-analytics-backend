@@ -21,11 +21,12 @@ async def purchases_by_group(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     stock_group: list[str] | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
 ):
     async with conn as c:
         return await purchase_repo.get_by_group(
-            c, from_date, to_date, stock_group
+            c, from_date, to_date, stock_group, qty_unit
         )
 
 
@@ -34,11 +35,12 @@ async def purchases_by_supplier(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     stock_group: list[str] | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
 ):
     async with conn as c:
         return await purchase_repo.get_suppliers(
-            c, from_date, to_date, stock_group
+            c, from_date, to_date, stock_group, qty_unit
         )
 
 
@@ -47,9 +49,10 @@ async def purchases_by_item(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     stock_group: list[str] | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
 ):
     async with conn as c:
         return await purchase_repo.get_items(
-            c, from_date, to_date, stock_group
+            c, from_date, to_date, stock_group, qty_unit
         )

@@ -5,6 +5,8 @@ SALES_ROW = {
     "stock_group": "GLOIRIO IRIS 1",
     "sales": 1000.0,
     "returns": 150.0,
+    "sales_qty": 10.0,
+    "returns_qty": 2.0,
 }
 RATE_DIFF_ROW = {"party_name": "Ply Planet", "amount": 40.0}
 FOLDER_ROW = {
@@ -49,7 +51,9 @@ async def test_report_shape_and_net_sales(client, mock_conn):
         },
     )
     data = (await client.get("/api/folder-analysis")).json()
-    assert data["sales"] == [{**SALES_ROW, "net_sales": 850.0}]
+    keys = ("party_name", "stock_group", "sales", "returns")
+    amounts = {k: SALES_ROW[k] for k in keys}
+    assert data["sales"] == [{**amounts, "net_sales": 850.0, "net_qty": 8.0}]
     assert data["rate_diffs"] == [RATE_DIFF_ROW]
     assert data["folders"][0]["first_sent"] == "2026-04-02"
     assert data["parties"] == ["Ply Planet"]
