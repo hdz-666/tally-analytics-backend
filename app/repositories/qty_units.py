@@ -6,6 +6,11 @@ alternate units make one main unit ("HIND BOND 7 STAR (10KG)": 1 Pcs = 10 KG).
 Voucher lines only carry the main-unit quantity, so the alternate quantity is
 quantity × conversion.
 
+Older items were set up in Tally without an alternate unit (HINDBOND 5KG
+before HIND BOND 7 STAR (5KG)); public.item_unit_map gives them one, and
+public.v_item_alt_unit merges both, so their old sales count too (setup.sql
+Part 2B).
+
 Every sales and purchase query takes an optional qty_unit. When given, the
 query keeps only the items whose alternate unit it is — mixing KG and Mtr in
 one total would be meaningless — and reports their quantity in that unit.
@@ -13,6 +18,9 @@ Amounts stay in rupees for the same rows.
 """
 
 import asyncpg
+
+# Each item's alternate unit and conversion: the mapping table, else Tally.
+_UNITS = "public.v_item_alt_unit"
 
 # Columns of the item-level materialized views, other than sold_qty.
 _VIEW_COLUMNS = {
@@ -39,19 +47,27 @@ def view_source(view: str, args: list, qty_unit: str | None) -> str:
     return (
         f"(SELECT {cols}, s.sold_qty * u.conversion AS sold_qty"
         f" FROM {view} s"
-        f" JOIN tallydb.mst_stock_item u"
-        f"   ON u.name = s.item AND u.alternate_uom = ${len(args)}) AS src"
+        f" JOIN {_UNITS} u"
+        f"   ON u.item = s.item AND u.alt_uom = ${len(args)}) AS src"
     )
 
 
 def line_unit(args: list, qty_unit: str | None) -> tuple[str, str]:
-    """For queries over voucher lines that join mst_stock_item as `si`:
-    (extra AND clause keeping that unit's items, factor for quantities)."""
+    """For queries over voucher lines (trn_inventory as `i`): (extra AND
+    clause keeping that unit's items, factor for quantities)."""
     if not qty_unit:
         return "", ""
     args.append(qty_unit)
-    clause = f"\n      AND si.alternate_uom = ${len(args)}"
-    return clause, " * si.conversion"
+    n = len(args)
+    clause = (
+        f"\n      AND i.item IN"
+        f" (SELECT item FROM {_UNITS} WHERE alt_uom = ${n})"
+    )
+    factor = (
+        f" * (SELECT u.conversion FROM {_UNITS} u"
+        f" WHERE u.item = i.item AND u.alt_uom = ${n})"
+    )
+    return clause, factor
 
 
 async def get_alt_units(
@@ -62,13 +78,11 @@ async def get_alt_units(
     scope = ""
     if allowed_groups is not None:
         args.append(allowed_groups)
-        scope = " AND parent = ANY($1)"
+        scope = " WHERE stock_group = ANY($1)"
     rows = await conn.fetch(
         f"""
-        SELECT alternate_uom AS uom, COUNT(*) AS items
-        FROM tallydb.mst_stock_item
-        WHERE NULLIF(alternate_uom, '') IS NOT NULL
-          AND COALESCE(conversion, 0) > 0{scope}
+        SELECT alt_uom AS uom, COUNT(*) AS items
+        FROM {_UNITS}{scope}
         GROUP BY 1
         ORDER BY 2 DESC, 1
         """,
