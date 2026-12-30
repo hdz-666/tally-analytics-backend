@@ -10,8 +10,13 @@ from app.core.auth import (
     require_roles,
 )
 from app.core.database import get_conn
-from app.repositories import stock_repo
-from app.schemas.stock import StockItemSchema, StockGroupSchema, StockSummarySchema
+from app.repositories import qty_units, stock_repo
+from app.schemas.stock import (
+    AltUnitSchema,
+    StockGroupSchema,
+    StockItemSchema,
+    StockSummarySchema,
+)
 
 router = APIRouter()
 
@@ -62,6 +67,17 @@ async def list_groups(
         for g in groups
         if g.name in allowed
     ]
+
+
+@router.get("/units", response_model=list[AltUnitSchema])
+async def list_alt_units(
+    conn: asyncpg.Connection = Depends(get_conn),
+    principal: Principal = Depends(get_principal),
+):
+    """Alternate units (KG, Mtr…) the quantity switch can show, with how many
+    items have each. Any sales or purchase endpoint takes one as qty_unit."""
+    async with conn as c:
+        return await qty_units.get_alt_units(c, principal.group_scope)
 
 
 @router.get(

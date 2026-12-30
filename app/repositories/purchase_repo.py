@@ -7,6 +7,7 @@ from datetime import date
 
 import asyncpg
 
+from app.repositories.qty_units import line_unit
 from app.repositories.sales_repo import line_filters
 from app.schemas.purchases import (
     ItemPurchaseSchema,
@@ -30,17 +31,19 @@ async def get_by_group(
     from_date: date | None = None,
     to_date: date | None = None,
     stock_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[PurchaseGroupSchema]:
     args: list = []
     filters = line_filters(args, from_date, to_date, stock_groups, None)
+    unit_filter, factor = line_unit(args, qty_unit)
     rows = await conn.fetch(
         f"""
         SELECT DATE_TRUNC('month', v.date)::date AS month,
                COALESCE(NULLIF(si.parent, ''), 'Uncategorised')
                                                  AS stock_group,
-               SUM(i.quantity)                   AS purchased_qty,
+               SUM(i.quantity{factor})           AS purchased_qty,
                SUM(ABS(i.amount))                AS purchased_amount
-        {_PURCHASE_LINES}{filters}
+        {_PURCHASE_LINES}{filters}{unit_filter}
         GROUP BY 1, 2
         ORDER BY 2, 1
         """,
@@ -54,18 +57,20 @@ async def get_suppliers(
     from_date: date | None = None,
     to_date: date | None = None,
     stock_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[SupplierPurchaseSchema]:
     args: list = []
     filters = line_filters(args, from_date, to_date, stock_groups, None)
+    unit_filter, factor = line_unit(args, qty_unit)
     rows = await conn.fetch(
         f"""
         SELECT COALESCE(NULLIF(v.party_name, ''), '(No party)') AS party_name,
                SUM(ABS(i.amount))     AS purchased_amount,
-               SUM(i.quantity)        AS purchased_qty,
+               SUM(i.quantity{factor}) AS purchased_qty,
                COUNT(DISTINCT i.item) AS item_count,
                COUNT(DISTINCT v.guid) AS invoice_count,
                MAX(v.date)            AS last_purchase
-        {_PURCHASE_LINES}{filters}
+        {_PURCHASE_LINES}{filters}{unit_filter}
         GROUP BY 1
         ORDER BY purchased_amount DESC
         """,
@@ -79,20 +84,22 @@ async def get_items(
     from_date: date | None = None,
     to_date: date | None = None,
     stock_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[ItemPurchaseSchema]:
     args: list = []
     filters = line_filters(args, from_date, to_date, stock_groups, None)
+    unit_filter, factor = line_unit(args, qty_unit)
     rows = await conn.fetch(
         f"""
         SELECT i.item,
                NULLIF(si.parent, '')  AS stock_group,
-               SUM(i.quantity)        AS purchased_qty,
+               SUM(i.quantity{factor}) AS purchased_qty,
                SUM(ABS(i.amount))     AS purchased_amount,
                SUM(ABS(i.amount))
-                 / NULLIF(SUM(i.quantity), 0) AS avg_rate,
+                 / NULLIF(SUM(i.quantity{factor}), 0) AS avg_rate,
                COUNT(DISTINCT v.guid) AS invoice_count,
                MAX(v.date)            AS last_purchase
-        {_PURCHASE_LINES}{filters}
+        {_PURCHASE_LINES}{filters}{unit_filter}
         GROUP BY i.item, si.parent
         ORDER BY purchased_amount DESC
         """,

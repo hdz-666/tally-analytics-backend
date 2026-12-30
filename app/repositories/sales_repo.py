@@ -1,5 +1,6 @@
 import asyncpg
 from datetime import date
+from app.repositories.qty_units import line_unit, view_source
 from app.schemas.sales import (
     MonthlySalesSchema,
     GroupSalesSchema,
@@ -31,6 +32,7 @@ async def get_monthly_sales(
     to_date: date | None = None,
     allowed_groups: list[str] | None = None,
     party: str | None = None,
+    qty_unit: str | None = None,
 ) -> list[MonthlySalesSchema]:
     conditions = []
     args: list = []
@@ -49,13 +51,16 @@ async def get_monthly_sales(
 
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     # A ledger filter needs the per-party view, summed back to item level.
+    view = view_source(
+        "v_sales_by_party" if party else "v_sales_monthly", args, qty_unit
+    )
     source = (
         f"""SELECT month, item, stock_group,
                    SUM(sold_qty) AS sold_qty, SUM(sold_amount) AS sold_amount
-            FROM v_sales_by_party {where}
+            FROM {view} {where}
             GROUP BY month, item, stock_group"""
         if party
-        else f"SELECT * FROM v_sales_monthly {where}"
+        else f"SELECT * FROM {view} {where}"
     )
     rows = await conn.fetch(f"{source} ORDER BY item, month", *args)
     return [MonthlySalesSchema(**dict(r)) for r in rows]
@@ -67,6 +72,7 @@ async def get_sales_by_group(
     to_date: date | None = None,
     allowed_groups: list[str] | None = None,
     party: str | None = None,
+    qty_unit: str | None = None,
 ) -> list[GroupSalesSchema]:
     conditions = []
     args: list = []
@@ -81,15 +87,18 @@ async def get_sales_by_group(
     _party(conditions, args, party)
 
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-    source = (
-        f"""SELECT month,
+    # The by-group view has no item, so a qty_unit needs an item-level view.
+    if party or qty_unit:
+        view = view_source(
+            "v_sales_by_party" if party else "v_sales_monthly", args, qty_unit
+        )
+        source = f"""SELECT month,
                    COALESCE(stock_group, 'Uncategorised') AS stock_group,
                    SUM(sold_qty) AS sold_qty, SUM(sold_amount) AS sold_amount
-            FROM v_sales_by_party {where}
+            FROM {view} {where}
             GROUP BY 1, 2"""
-        if party
-        else f"SELECT * FROM v_sales_by_group {where}"
-    )
+    else:
+        source = f"SELECT * FROM v_sales_by_group {where}"
     rows = await conn.fetch(f"{source} ORDER BY stock_group, month", *args)
     return [GroupSalesSchema(**dict(r)) for r in rows]
 
@@ -101,9 +110,11 @@ async def get_top_movers(
     to_date: date | None = None,
     stock_group: str | None = None,
     allowed_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[TopMoverSchema]:
     # v_top_moving_items is unfiltered, so any filter needs the live query.
-    if from_date or to_date or stock_group or allowed_groups is not None:
+    filtered = from_date or to_date or stock_group or qty_unit
+    if filtered or allowed_groups is not None:
         conditions: list[str] = []
         args: list = [limit]
         if from_date:
@@ -117,13 +128,14 @@ async def get_top_movers(
             conditions.append(f"stock_group = ${len(args)}")
         _scope(conditions, args, allowed_groups)
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+        view = view_source("v_sales_monthly", args, qty_unit)
         rows = await conn.fetch(
             f"""
             SELECT item, stock_group,
                    SUM(sold_qty)         AS total_qty,
                    SUM(sold_amount)      AS total_amount,
                    COUNT(DISTINCT month) AS months_active
-            FROM v_sales_monthly
+            FROM {view}
             {where}
             GROUP BY item, stock_group
             ORDER BY total_amount DESC
@@ -181,6 +193,7 @@ async def get_ledger_sales(
     to_date: date | None = None,
     stock_groups: list[str] | None = None,
     allowed_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[LedgerSalesSchema]:
     """Sales per ledger (party) — read from the vouchers, not the monthly
     views, so invoice counts and the last sale date are exact."""
@@ -188,15 +201,16 @@ async def get_ledger_sales(
     filters = line_filters(
         args, from_date, to_date, stock_groups, allowed_groups
     )
+    unit_filter, factor = line_unit(args, qty_unit)
     rows = await conn.fetch(
         f"""
         SELECT v.party_name,
                SUM(ABS(i.amount))     AS sold_amount,
-               SUM(ABS(i.quantity))   AS sold_qty,
+               SUM(ABS(i.quantity){factor}) AS sold_qty,
                COUNT(DISTINCT i.item) AS item_count,
                COUNT(DISTINCT v.guid) AS invoice_count,
                MAX(v.date)            AS last_sale
-        {_SALES_LINES}{filters}
+        {_SALES_LINES}{filters}{unit_filter}
         GROUP BY v.party_name
         ORDER BY sold_amount DESC
         """,
@@ -212,12 +226,14 @@ async def get_ledger_invoices(
     to_date: date | None = None,
     stock_groups: list[str] | None = None,
     allowed_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[LedgerInvoiceLineSchema]:
     """One ledger's sales lines, newest first, with their voucher."""
     args: list = [party]
     filters = line_filters(
         args, from_date, to_date, stock_groups, allowed_groups
     )
+    unit_filter, factor = line_unit(args, qty_unit)
     rows = await conn.fetch(
         f"""
         SELECT v.guid           AS voucher_id,
@@ -226,10 +242,10 @@ async def get_ledger_invoices(
                v.voucher_type,
                i.item,
                si.parent        AS stock_group,
-               ABS(i.quantity)  AS qty,
+               ABS(i.quantity){factor} AS qty,
                ABS(i.amount)    AS amount
         {_SALES_LINES}
-      AND v.party_name = $1{filters}
+      AND v.party_name = $1{filters}{unit_filter}
         ORDER BY v.date DESC, v.voucher_number DESC, i.item
         """,
         *args,

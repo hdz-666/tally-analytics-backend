@@ -23,6 +23,7 @@ _NO_CONTENT = status.HTTP_204_NO_CONTENT
 async def folder_analysis(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
 ):
     async with conn as c:
@@ -34,7 +35,9 @@ async def folder_analysis(
             if dealers else []
         )
         return FolderAnalysisSchema(
-            sales=await repo.get_party_group_sales(c, from_date, to_date),
+            sales=await repo.get_party_group_sales(
+                c, from_date, to_date, qty_unit
+            ),
             rate_diffs=await repo.get_rate_diffs(c, from_date, to_date),
             folders=await repo.get_folder_sends(c),
             matches=matches,

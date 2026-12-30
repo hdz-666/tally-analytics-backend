@@ -1,5 +1,6 @@
 import asyncpg
 from datetime import date
+from app.repositories.qty_units import view_source
 from app.schemas.sales_area import (
     AreaSalesSchema,
     AreaClientSchema,
@@ -49,6 +50,7 @@ async def get_sales_by_area(
     stock_groups: list[str] | None = None,
     pincode: str | None = None,
     allowed_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[AreaSalesSchema]:
     args: list = []
     conditions = _filter_conditions(
@@ -56,10 +58,11 @@ async def get_sales_by_area(
         allowed_groups,
     )
     where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
+    source = view_source("public.v_sales_by_area", args, qty_unit)
     rows = await conn.fetch(
         f"""
         WITH filtered AS (
-            SELECT * FROM public.v_sales_by_area {where}
+            SELECT * FROM {source} {where}
         ),
         -- A city's marker sits at its master pincode — the single pincode
         -- with the most sales in that city — rather than a computed average,
@@ -121,6 +124,7 @@ async def get_clients_in_area(
     stock_groups: list[str] | None = None,
     pincode: str | None = None,
     allowed_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[AreaClientSchema]:
     args: list = [area]
     conditions = ["area = $1"] + _filter_conditions(
@@ -128,13 +132,14 @@ async def get_clients_in_area(
         allowed_groups,
     )
     where = "WHERE " + " AND ".join(conditions)
+    source = view_source("public.v_sales_by_area", args, qty_unit)
     rows = await conn.fetch(
         f"""
         SELECT party_name,
                SUM(sold_qty)              AS sold_qty,
                SUM(sold_amount)           AS sold_amount,
                COUNT(DISTINCT item)       AS item_count
-        FROM public.v_sales_by_area
+        FROM {source}
         {where}
         GROUP BY party_name
         ORDER BY sold_amount DESC
@@ -152,6 +157,7 @@ async def get_pincodes_in_area(
     item: str | None = None,
     stock_groups: list[str] | None = None,
     allowed_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[PincodeSalesSchema]:
     """Pincode-level breakdown within one city — the drill-down step between
     the city total and its clients, for locality-level targeting."""
@@ -161,6 +167,7 @@ async def get_pincodes_in_area(
         allowed_groups,
     )
     where = "WHERE " + " AND ".join(conditions)
+    source = view_source("public.v_sales_by_area", args, qty_unit)
     rows = await conn.fetch(
         f"""
         SELECT pincode,
@@ -171,7 +178,7 @@ async def get_pincodes_in_area(
                SUM(sold_qty)              AS sold_qty,
                SUM(sold_amount)           AS sold_amount,
                COUNT(DISTINCT party_name) AS client_count
-        FROM public.v_sales_by_area
+        FROM {source}
         {where}
         GROUP BY pincode
         ORDER BY sold_amount DESC
@@ -187,6 +194,7 @@ async def get_items_for_client(
     from_date: date | None = None,
     to_date: date | None = None,
     allowed_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[ClientItemSchema]:
     args: list = [party_name]
     conditions = ["party_name = $1"] + _filter_conditions(
@@ -194,12 +202,13 @@ async def get_items_for_client(
         allowed_groups,
     )
     where = "WHERE " + " AND ".join(conditions)
+    source = view_source("public.v_sales_by_area", args, qty_unit)
     rows = await conn.fetch(
         f"""
         SELECT item, stock_group,
                SUM(sold_qty)      AS sold_qty,
                SUM(sold_amount)   AS sold_amount
-        FROM public.v_sales_by_area
+        FROM {source}
         {where}
         GROUP BY item, stock_group
         ORDER BY sold_amount DESC
@@ -216,6 +225,7 @@ async def get_pincodes(
     item: str | None = None,
     stock_groups: list[str] | None = None,
     allowed_groups: list[str] | None = None,
+    qty_unit: str | None = None,
 ) -> list[PincodeSalesSchema]:
     """Distinct pincodes seen in the data — a finer-grained, searchable
     complement to the city-level `area` rollup (one city can span several
@@ -227,6 +237,7 @@ async def get_pincodes(
         allowed_groups,
     )
     where = "WHERE " + " AND ".join(conditions)
+    source = view_source("public.v_sales_by_area", args, qty_unit)
     rows = await conn.fetch(
         f"""
         SELECT pincode,
@@ -237,7 +248,7 @@ async def get_pincodes(
                SUM(sold_qty)              AS sold_qty,
                SUM(sold_amount)           AS sold_amount,
                COUNT(DISTINCT party_name) AS client_count
-        FROM public.v_sales_by_area
+        FROM {source}
         {where}
         GROUP BY pincode
         ORDER BY sold_amount DESC

@@ -28,12 +28,14 @@ async def monthly_sales(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     party: str | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_repo.get_monthly_sales(
-            c, item, from_date, to_date, principal.group_scope, party
+            c, item, from_date, to_date, principal.group_scope, party,
+            qty_unit=qty_unit,
         )
 
 
@@ -42,12 +44,14 @@ async def sales_by_group(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     party: str | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_repo.get_sales_by_group(
-            c, from_date, to_date, principal.group_scope, party
+            c, from_date, to_date, principal.group_scope, party,
+            qty_unit=qty_unit,
         )
 
 
@@ -56,12 +60,14 @@ async def ledger_sales(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     stock_group: list[str] | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_repo.get_ledger_sales(
-            c, from_date, to_date, stock_group, principal.group_scope
+            c, from_date, to_date, stock_group, principal.group_scope,
+            qty_unit=qty_unit,
         )
 
 
@@ -74,12 +80,14 @@ async def ledger_invoices(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     stock_group: list[str] | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         lines = await sales_repo.get_ledger_invoices(
-            c, party, from_date, to_date, stock_group, principal.group_scope
+            c, party, from_date, to_date, stock_group, principal.group_scope,
+            qty_unit=qty_unit,
         )
     if principal.role == COMPANY_EXEC:
         # Company execs see sales totals, not per-line amounts.
@@ -93,13 +101,14 @@ async def top_movers(
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
     stock_group: str | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_repo.get_top_movers(
             c, limit, from_date, to_date, stock_group,
-            principal.group_scope,
+            principal.group_scope, qty_unit=qty_unit
         )
 
 
@@ -110,13 +119,14 @@ async def sales_by_area(
     item: str | None = Query(None),
     stock_group: list[str] | None = Query(None),
     pincode: str | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_area_repo.get_sales_by_area(
             c, from_date, to_date, item, stock_group, pincode,
-            principal.group_scope,
+            principal.group_scope, qty_unit=qty_unit
         )
 
 
@@ -128,13 +138,14 @@ async def area_clients(
     item: str | None = Query(None),
     stock_group: list[str] | None = Query(None),
     pincode: str | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_area_repo.get_clients_in_area(
             c, area, from_date, to_date, item, stock_group, pincode,
-            principal.group_scope,
+            principal.group_scope, qty_unit=qty_unit
         )
 
 
@@ -145,13 +156,14 @@ async def area_pincodes(
     to_date: date | None = Query(None),
     item: str | None = Query(None),
     stock_group: list[str] | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_area_repo.get_pincodes_in_area(
             c, area, from_date, to_date, item, stock_group,
-            principal.group_scope,
+            principal.group_scope, qty_unit=qty_unit
         )
 
 
@@ -160,13 +172,14 @@ async def client_items(
     party_name: str,
     from_date: date | None = Query(None),
     to_date: date | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_area_repo.get_items_for_client(
             c, party_name, from_date, to_date,
-            principal.group_scope,
+            principal.group_scope, qty_unit=qty_unit
         )
 
 
@@ -176,11 +189,12 @@ async def pincodes(
     to_date: date | None = Query(None),
     item: str | None = Query(None),
     stock_group: list[str] | None = Query(None),
+    qty_unit: str | None = Query(None),
     conn: asyncpg.Connection = Depends(get_conn),
     principal: Principal = Depends(get_principal),
 ):
     async with conn as c:
         return await sales_area_repo.get_pincodes(
             c, from_date, to_date, item, stock_group,
-            principal.group_scope,
+            principal.group_scope, qty_unit=qty_unit
         )
