@@ -98,6 +98,16 @@ class RecordSaveResult(BaseModel):
     warnings: list[str] = []
 
 
+class RecordsIn(BaseModel):
+    """Several records saved together, e.g. one retailer's order."""
+    records: list[RecordIn] = Field(min_length=1, max_length=100)
+
+
+class RecordsSaveResult(BaseModel):
+    created: int
+    warnings: list[str] = []
+
+
 class RecordIdsIn(BaseModel):
     ids: list[int] = Field(min_length=1, max_length=500)
 

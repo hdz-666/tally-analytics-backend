@@ -144,6 +144,52 @@ async def test_create_record_takes_stock(client, mock_conn):
     assert stock_args == [1, 3]
 
 
+async def test_bulk_create_saves_every_line(client, mock_conn):
+    mock_conn.fetchrow.side_effect = [
+        {"stock_group": "Gloirio"},                  # one catalog, checked once
+        {"id": 4, "tally_party": None},              # dealer, line 1
+        {"id": 4, "tally_party": None},              # dealer, line 2
+    ]
+    mock_conn.fetchval.return_value = 7
+    line = {**RECORD_BODY, "status": "queued"}
+    response = await client.post(
+        "/api/order-book/records/bulk",
+        json={"records": [line, {**line, "type": "box", "qty": 1}]},
+    )
+    assert response.status_code == 201
+    assert response.json() == {"created": 2, "warnings": []}
+    inserts = [
+        c.args for c in mock_conn.fetchval.call_args_list
+        if "INSERT INTO public.catalog_records" in c.args[0]
+    ]
+    assert [(a[6], a[7]) for a in inserts] == [("folder", 3), ("box", 1)]
+
+
+async def test_bulk_create_checks_every_catalog(
+    client, mock_conn, as_principal
+):
+    as_principal(company_exec())
+    groups = {1: "Gloirio", 2: "Other"}
+
+    async def fetchrow(sql, catalog_id, *_):
+        return {"stock_group": groups[catalog_id]}
+
+    mock_conn.fetchrow.side_effect = fetchrow
+    response = await client.post(
+        "/api/order-book/records/bulk",
+        json={"records": [RECORD_BODY, {**RECORD_BODY, "catalog_id": 2}]},
+    )
+    assert response.status_code == 403
+    mock_conn.fetchval.assert_not_called()
+
+
+async def test_bulk_create_needs_a_record(client):
+    response = await client.post(
+        "/api/order-book/records/bulk", json={"records": []}
+    )
+    assert response.status_code == 422
+
+
 async def test_negative_stock_saves_with_warning(client, mock_conn):
     mock_conn.fetchrow.side_effect = [
         {"stock_group": "Gloirio"},

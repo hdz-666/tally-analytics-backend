@@ -23,6 +23,8 @@ from app.schemas.order_book import (
     RecordIn,
     RecordSaveResult,
     RecordSchema,
+    RecordsIn,
+    RecordsSaveResult,
 )
 
 # Open to every role (main.py). Catalogs: admins add/modify/delete,
@@ -185,6 +187,26 @@ async def create_record(
     principal: Principal = Depends(get_principal),
 ):
     return await _save(conn, principal, body)
+
+
+@router.post(
+    "/records/bulk",
+    response_model=RecordsSaveResult,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_records(
+    body: RecordsIn,
+    conn: asyncpg.Connection = Depends(get_conn),
+    principal: Principal = Depends(get_principal),
+):
+    """Add several records at once (one retailer's order), all or none."""
+    async with conn as c:
+        for catalog_id in {r.catalog_id for r in body.records}:
+            await _check_catalog(c, principal, catalog_id)
+        warnings = await order_book_repo.create_records(
+            c, body.records, principal.id
+        )
+    return RecordsSaveResult(created=len(body.records), warnings=warnings)
 
 
 @router.put("/records/{record_id}", response_model=RecordSaveResult)
