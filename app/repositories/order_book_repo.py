@@ -280,6 +280,18 @@ async def save_record(
     return record_id, [warning] if warning else []
 
 
+async def create_records(
+    conn: asyncpg.Connection, records: list[RecordIn], user_id: str
+) -> list[str]:
+    """Create several records, all or none. Returns any stock warnings."""
+    warnings: list[str] = []
+    async with conn.transaction():
+        for record in records:
+            _, w = await save_record(conn, record, user_id)
+            warnings.extend(w)
+    return warnings
+
+
 async def set_presence(
     conn: asyncpg.Connection, record_id: int, presence: str, checked_on
 ) -> None:
